@@ -503,31 +503,59 @@ for nome in sys.argv[1:]:
 
     @unittest.skipUnless(os.name == "nt", "DACL Windows")
     def test_windows_lote_e_arvore_privados(self):
-        def testar_acl(origem, *, lote=False):
-            # Exibe apenas um código de saída. SIDs de contas ficam no subprocesso.
-            comando = """
-$ErrorActionPreference='Stop'
-$proprietario=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$permitidos=@($proprietario,'S-1-3-4','S-1-5-18','S-1-5-32-544')
-foreach ($p in @('.', 'core', 'core/versao.py')) {
-    $acl=Get-Acl -LiteralPath $p
-    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $proprietario) {exit 1}
-    $regras=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
-    if ($regras.Count -eq 0 -or
-        ($regras | Where-Object {$_.AccessControlType -eq 'Allow' -and
-                                 $_.IdentityReference.Value -notin $permitidos})) {exit 2}
-}
-"""
-            if lote:
-                comando = comando.replace("'core', 'core/versao.py'",
-                                          "'SEAGBH.exe', 'inspecao-seg01a.json'")
-            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", comando],
-                           cwd=origem, check=True, capture_output=True, timeout=20)
+        import ctypes as c
+        from ctypes import wintypes as w
+        import re
 
-        self._construcao_simulada(self.original, analisar_durante=lambda p, _: testar_acl(p.parent))
-        lote = self.raiz / "dist/equipalvo-validado"
-        # A mesma regra precisa ser mantida após o rename.
-        testar_acl(lote, lote=True)
+        advapi = c.WinDLL("advapi32", use_last_error=True)
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        ponteiro = c.POINTER(c.c_void_p)
+        consultar = advapi.GetNamedSecurityInfoW
+        consultar.argtypes = [w.LPWSTR, w.DWORD, w.DWORD, *([ponteiro] * 5)]
+        consultar.restype = w.DWORD
+        converter = advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW
+        converter.argtypes = [c.c_void_p, w.DWORD, w.DWORD, ponteiro, c.POINTER(w.DWORD)]
+        converter.restype = w.BOOL
+        liberar = kernel.LocalFree
+        liberar.argtypes = [c.c_void_p]
+        liberar.restype = c.c_void_p
+
+        def ler_dacl(caminho):
+            descritor, texto = c.c_void_p(), c.c_void_p()
+            # SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+            erro = consultar(str(caminho), 1, 5, None, None, None, None, c.byref(descritor))
+            if erro:
+                raise c.WinError(erro)
+            try:
+                if not converter(descritor, 1, 5, c.byref(texto), None):
+                    raise c.WinError(c.get_last_error())
+                dono, separador, dacl = c.wstring_at(texto).partition("D:")
+                self.assertTrue(separador and dono.startswith("O:"), "descritor incompleto")
+                return dono[2:], dacl
+            finally:
+                if texto:
+                    liberar(texto)
+                liberar(descritor)
+
+        proprietario, _ = ler_dacl(self.raiz)
+        permitidos = {proprietario, "OW", "SY", "BA", "S-1-3-4", "S-1-5-18", "S-1-5-32-544"}
+
+        def testar_acl(origem, nomes):
+            for caminho in (origem, *(origem / nome for nome in nomes)):
+                dono, dacl = ler_dacl(caminho)
+                regras = [ace.split(";") for ace in re.findall(r"\(([^()]*)\)", dacl)]
+                self.assertTrue(dono == proprietario, "proprietário divergente")
+                self.assertTrue(regras, "DACL sem regras")
+                self.assertTrue(all(len(r) == 6 and r[0] in {"A", "D"} for r in regras))
+                self.assertTrue(any(r[0] == "A" for r in regras), "DACL sem concessões")
+                self.assertTrue(all(r[-1] in permitidos for r in regras if r[0] == "A"),
+                                "DACL concede acesso fora da fronteira")
+
+        self._construcao_simulada(
+            self.original,
+            analisar_durante=lambda p, _: testar_acl(p.parent, ("core", "core/versao.py")),
+        )
+        testar_acl(self.raiz / "dist/equipalvo-validado", ("SEAGBH.exe", "inspecao-seg01a.json"))
 
 
 if __name__ == "__main__":
