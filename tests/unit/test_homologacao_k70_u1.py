@@ -44,6 +44,8 @@ def _chamada(arvore, nome):
 class ArvoreSinteticaTest(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(TemporaryDirectory(prefix="k70-h2a-")))
+        self.executar = self.enterContext(patch.object(insumos.subprocess, "run"))
+        self.sha_spec = insumos._sha_spec_aprovado()
         self.anterior = self.base / "anterior"
         insumos.preparar(RAIZ, self.anterior, "anterior")
 
@@ -51,8 +53,8 @@ class ArvoreSinteticaTest(unittest.TestCase):
         candidata = self.base / "candidata"
         insumos.preparar(RAIZ, candidata, "candidata")
         identidades = []
-        for destino in (self.anterior, candidata):
-            pacote = insumos.validar_arvore(destino)
+        for destino, variante in ((self.anterior, "anterior"), (candidata, "candidata")):
+            pacote = insumos.validar_arvore(destino, variante, sha_spec=self.sha_spec)
             existentes = {p.relative_to(pacote).as_posix() for p in pacote.rglob("*") if p.is_file()}
             self.assertEqual(existentes, set(insumos.FONTES) | {"variante.json"})
             for nome, (origem, digest) in insumos.FONTES.items():
@@ -66,6 +68,156 @@ class ArvoreSinteticaTest(unittest.TestCase):
         self.assertEqual({d["produto"] for d in identidades}, {_constante(lancador, "PRODUTO")})
         self.assertEqual({d["variante"]: d["versao"] for d in identidades}, _constante(lancador, "VERSOES"))
 
+    def test_recusa_candidata_legitima_no_lugar_da_anterior(self):
+        (self.anterior / "pacote/variante.json").write_bytes(
+            (PASTA / "fixtures/candidata.json").read_bytes().replace(b"\r\n", b"\n"))
+        with self.assertRaisesRegex(ValueError, "variante.json"):
+            insumos.validar_arvore(self.anterior, "anterior", sha_spec=self.sha_spec)
+        with self.assertRaisesRegex(ValueError, "variante.json"):
+            insumos.construir(self.anterior, "anterior")
+        self.executar.assert_not_called()
+
+    def test_recusa_anterior_legitima_no_lugar_da_candidata(self):
+        candidata = self.base / "candidata"
+        insumos.preparar(RAIZ, candidata, "candidata")
+        (candidata / "pacote/variante.json").write_bytes(
+            (self.anterior / "pacote/variante.json").read_bytes())
+        with self.assertRaisesRegex(ValueError, "variante.json"):
+            insumos.validar_arvore(candidata, "candidata", sha_spec=self.sha_spec)
+        with self.assertRaisesRegex(ValueError, "variante.json"):
+            insumos.construir(candidata, "candidata")
+        self.executar.assert_not_called()
+
+    def test_recusa_alteracao_exclusiva_do_spec(self):
+        spec = self.anterior / "homologacao.spec"
+        spec.write_bytes(spec.read_bytes() + b"# divergencia inerte\n")
+        with self.assertRaisesRegex(ValueError, "homologacao.spec"):
+            insumos.validar_arvore(self.anterior, "anterior", sha_spec=self.sha_spec)
+        with self.assertRaisesRegex(ValueError, "homologacao.spec"):
+            insumos.construir(self.anterior, "anterior")
+        self.executar.assert_not_called()
+
+    def test_identidade_desconhecida_recusada_em_todas_as_etapas(self):
+        destino = self.base / "inexistente"
+        with self.assertRaisesRegex(ValueError, "variante inválida"):
+            insumos.preparar(RAIZ, destino, "outra")
+        self.assertFalse(destino.exists())
+        with self.assertRaisesRegex(ValueError, "variante inválida"):
+            insumos.validar_arvore(self.anterior, "outra", sha_spec=self.sha_spec)
+        with self.assertRaisesRegex(ValueError, "variante inválida"):
+            insumos.construir(self.anterior, "outra")
+        self.executar.assert_not_called()
+
+    def test_preparacao_recusa_spec_de_origem_divergente_antes_de_criar_destino(self):
+        ler = insumos._ler
+
+        def adulterar(caminho):
+            dados = ler(caminho)
+            return dados + b"\n" if caminho == PASTA / "homologacao.spec" else dados
+
+        destino = self.base / "nova"
+        with patch.object(insumos, "_ler", adulterar), self.assertRaisesRegex(ValueError, "homologacao.spec"):
+            insumos.preparar(RAIZ, destino, "anterior")
+        self.assertFalse(destino.exists())
+        self.executar.assert_not_called()
+
+    def test_spec_ausente_impede_invocacao(self):
+        (self.anterior / "homologacao.spec").unlink()
+        with self.assertRaisesRegex(ValueError, "entradas ausentes"):
+            insumos.construir(self.anterior, "anterior")
+        self.executar.assert_not_called()
+
+    def test_referencia_externa_ausente_invalida_ou_divergente_impede_invocacao(self):
+        referencia = self.base / "homologacao.spec.sha256"
+        self.assertFalse((self.anterior / referencia.name).exists())
+        with patch.object(insumos, "__file__", str(self.base / "preparar.py")):
+            with self.assertRaises(FileNotFoundError):
+                insumos.construir(self.anterior, "anterior")
+            for invalida in (b"", b"g" * 64 + b"\n", b"a" * 63 + b"\n",
+                             self.sha_spec.encode() + b"\nsegunda linha\n"):
+                with self.subTest(invalida=invalida):
+                    referencia.write_bytes(invalida)
+                    with self.assertRaisesRegex(ValueError, "referência de integridade"):
+                        insumos.construir(self.anterior, "anterior")
+            referencia.write_bytes(b"0" * 64 + b"\n")
+            with self.assertRaisesRegex(ValueError, "homologacao.spec"):
+                insumos.construir(self.anterior, "anterior")
+        self.executar.assert_not_called()
+
+    def test_referencia_dentro_da_arvore_nao_autoriza_spec_substituido(self):
+        spec = self.anterior / "homologacao.spec"
+        spec.write_bytes(b"# somente dados\n")
+        (self.anterior / "homologacao.spec.sha256").write_bytes(
+            sha256(spec.read_bytes()).hexdigest().encode() + b"\n")
+        with self.assertRaisesRegex(ValueError, "entradas ausentes ou extras"):
+            insumos.construir(self.anterior, "anterior")
+        self.executar.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "O build protegido exige handles Windows")
+    def test_invocacao_simulada_recebe_identidade_e_retem_insumos_ate_o_retorno(self):
+        def conferir(comando, *, cwd, check):
+            self.assertTrue(check)
+            self.assertEqual(cwd, self.base / f"{variante}-build")
+            self.assertEqual(comando, [
+                sys.executable, "-I", "-B", "-m", "PyInstaller",
+                "--workpath", str(cwd / "work"), "--distpath", str(cwd / "dist"),
+                str(raiz / "homologacao.spec"), "--", variante, self.sha_spec,
+            ])
+            for caminho in (raiz / "homologacao.spec", raiz / "pacote/variante.json"):
+                self.assertTrue(caminho.read_bytes())
+                with self.assertRaises(PermissionError):
+                    with caminho.open("ab"):
+                        self.fail("escrita permitida durante a invocação")
+                with self.assertRaises(PermissionError):
+                    caminho.rename(caminho.with_suffix(".trocado"))
+
+        self.executar.side_effect = conferir
+        for variante in ("anterior", "candidata"):
+            raiz = self.base / variante
+            if variante == "candidata":
+                insumos.preparar(RAIZ, raiz, variante)
+            with patch.object(sys, "argv", ["preparar.py", "--construir", variante, str(raiz)]):
+                insumos.main()
+            (raiz / "homologacao.spec").unlink()
+        self.assertEqual(self.executar.call_count, 2)
+
+    @unittest.skipUnless(os.name == "nt", "O build protegido exige handles Windows")
+    def test_recusa_preparador_adulterado_antes_da_invocacao(self):
+        (self.anterior / "preparar.py").write_bytes(b"# dados inertes\n")
+        with self.assertRaisesRegex(ValueError, "preparador divergente"):
+            insumos.construir(self.anterior, "anterior")
+        self.executar.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "O build protegido exige handles Windows")
+    def test_revalida_spec_apos_adquirir_protecao(self):
+        proteger = insumos._somente_leitura_windows
+        spec = self.anterior / "homologacao.spec"
+
+        def trocar_antes_do_handle(caminho):
+            if caminho == spec:
+                spec.write_bytes(spec.read_bytes() + b"\n")
+            return proteger(caminho)
+
+        with patch.object(insumos, "_somente_leitura_windows", trocar_antes_do_handle):
+            with self.assertRaisesRegex(ValueError, "homologacao.spec"):
+                insumos.construir(self.anterior, "anterior")
+        self.executar.assert_not_called()
+        spec.unlink()
+
+    @unittest.skipUnless(os.name == "nt", "O build protegido exige handles Windows")
+    def test_escritor_ativo_impede_invocacao_e_falha_do_filho_libera_handles(self):
+        variante = self.anterior / "pacote/variante.json"
+        spec = self.anterior / "homologacao.spec"
+        with variante.open("ab"), self.assertRaises(PermissionError):
+            insumos.construir(self.anterior, "anterior")
+        self.executar.assert_not_called()
+        self.executar.side_effect = insumos.subprocess.CalledProcessError(1, "simulado")
+        with self.assertRaises(insumos.subprocess.CalledProcessError):
+            insumos.construir(self.anterior, "anterior")
+        self.executar.assert_called_once()
+        spec.unlink()
+        variante.unlink()
+
     def test_recusa_extras_dentro_e_fora_do_pacote(self):
         for nome in (".env", "pacote/dados.db", "pacote/core/licenca.py",
                      "pacote/historico_chaves.json", "pacote/chave.pem"):
@@ -73,17 +225,17 @@ class ArvoreSinteticaTest(unittest.TestCase):
                 extra = self.anterior / nome
                 extra.write_bytes(b"fixture sem dados reais")
                 with self.assertRaisesRegex(ValueError, "entradas ausentes ou extras"):
-                    insumos.validar_arvore(self.anterior)
+                    insumos.validar_arvore(self.anterior, "anterior", sha_spec=self.sha_spec)
                 extra.unlink()
         (self.anterior / "pacote" / "Backups").mkdir()
         with self.assertRaisesRegex(ValueError, "entradas ausentes ou extras"):
-            insumos.validar_arvore(self.anterior)
+            insumos.validar_arvore(self.anterior, "anterior", sha_spec=self.sha_spec)
 
     def test_recusa_conteudo_alterado_com_nome_permitido(self):
         alvo = self.anterior / "pacote" / "core" / "atualizacao.py"
         alvo.write_bytes(b"# fonte de teste fora do manifesto\n")
         with self.assertRaisesRegex(ValueError, "conteúdo fora do inventário"):
-            insumos.validar_arvore(self.anterior)
+            insumos.validar_arvore(self.anterior, "anterior", sha_spec=self.sha_spec)
 
     def test_recusa_variante_e_lock_alterados(self):
         for nome in ("pacote/variante.json", insumos.REQUISITOS):
@@ -92,7 +244,7 @@ class ArvoreSinteticaTest(unittest.TestCase):
                 antes = alvo.read_bytes()
                 alvo.write_bytes(antes + b"\n")
                 with self.assertRaises(ValueError):
-                    insumos.validar_arvore(self.anterior)
+                    insumos.validar_arvore(self.anterior, "anterior", sha_spec=self.sha_spec)
                 alvo.write_bytes(antes)
 
     def test_recusa_hardlink_mesmo_com_os_bytes_aprovados(self):
@@ -102,7 +254,7 @@ class ArvoreSinteticaTest(unittest.TestCase):
         alvo.unlink()
         os.link(original, alvo)
         with self.assertRaisesRegex(ValueError, "tipo de caminho"):
-            insumos.validar_arvore(self.anterior)
+            insumos.validar_arvore(self.anterior, "anterior", sha_spec=self.sha_spec)
 
     def test_recusa_juncao_antes_de_listar_o_diretorio(self):
         pacote = self.anterior / "pacote"
@@ -120,7 +272,7 @@ class ArvoreSinteticaTest(unittest.TestCase):
 
         with patch.object(Path, "lstat", reparse), patch.object(Path, "iterdir", listar):
             with self.assertRaisesRegex(ValueError, "tipo de caminho"):
-                insumos.validar_arvore(self.anterior)
+                insumos.validar_arvore(self.anterior, "anterior", sha_spec=self.sha_spec)
 
     def test_recusa_link_no_ancestral_antes_de_acessar_os_insumos(self):
         lstat = Path.lstat
@@ -133,7 +285,7 @@ class ArvoreSinteticaTest(unittest.TestCase):
 
         with patch.object(Path, "lstat", link):
             with self.assertRaisesRegex(ValueError, "tipo de caminho"):
-                insumos.validar_arvore(self.anterior)
+                insumos.validar_arvore(self.anterior, "anterior", sha_spec=self.sha_spec)
 
     def test_recusa_destino_relativo_ou_existente(self):
         with self.assertRaisesRegex(ValueError, "destino inválido"):
@@ -186,6 +338,12 @@ class ConfiguracaoEstaticaTest(unittest.TestCase):
         validacao = next(no for no in ast.walk(spec) if isinstance(no, ast.Call)
                          and ast.unparse(no.func) == "escopo['validar_arvore']")
         self.assertLess(validacao.lineno, _chamada(spec, "Analysis").lineno)
+        self.assertEqual(ast.unparse(validacao),
+                         "escopo['validar_arvore'](raiz, variante_esperada, sha_spec=sha_spec)")
+        argumentos = next(no for no in spec.body if isinstance(no, ast.Assign)
+                          and ast.unparse(no.targets[0]) == "(variante_esperada, sha_spec)")
+        self.assertEqual(ast.unparse(argumentos.value), "sys.argv[1:]")
+        self.assertLess(argumentos.lineno, validacao.lineno)
 
     def test_grafo_so_usa_stdlib_e_os_modulos_autorizados(self):
         spec = _chamada(_arvore(PASTA / "homologacao.spec"), "Analysis")

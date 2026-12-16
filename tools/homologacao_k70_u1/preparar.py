@@ -1,10 +1,14 @@
-"""Prepara e valida insumos sintéticos. Este módulo não gera executáveis."""
+"""Prepara insumos sintéticos. O build exige --construir e autorização separada."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import os
 from pathlib import Path
+import re
 import stat
+import subprocess
+import sys
 
 
 PASTA = Path("tools/homologacao_k70_u1")
@@ -29,7 +33,8 @@ VARIANTES = {
 }
 REQUISITOS = "requirements-build-windows.txt"
 SHA_REQUISITOS = "0f6ad36e013466c7935d85bc768ddd24c356d9af4de87eaccec786d9e4572bc9"
-CONTROLES = {"homologacao.spec", "preparar.py", REQUISITOS}
+SPEC = "homologacao.spec"
+CONTROLES = {SPEC, "preparar.py", REQUISITOS}
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _LIMITE = 64 * 1024
 
@@ -74,20 +79,32 @@ def _conferir_nomes(pasta: Path, esperados: set[str]) -> None:
         raise ValueError("entradas ausentes ou extras na árvore de homologação")
 
 
-def validar_arvore(raiz: Path) -> Path:
-    """Exige a árvore exata e devolve a pasta que o spec pode analisar."""
+def _sha_spec_aprovado() -> str:
+    """Referência do checkout revisado, nunca do diretório preparado."""
+    referencia = Path(__file__).absolute().with_name(SPEC + ".sha256")
+    _conferir_diretorio(referencia.parent)
+    dados = _ler(referencia)
+    if not re.fullmatch(rb"[0-9a-f]{64}\r?\n", dados):
+        raise ValueError("referência de integridade do spec inválida")
+    return dados[:64].decode("ascii")
+
+
+def validar_arvore(raiz: Path, variante_esperada: str, *, sha_spec: str) -> Path:
+    """Confere a árvore contra a variante e o digest fornecidos pelo chamador confiável."""
+    if variante_esperada not in VARIANTES:
+        raise ValueError("variante inválida")
     _conferir_diretorio(raiz)
     _conferir_nomes(raiz, CONTROLES | {"pacote"})
     for nome in CONTROLES:
         _exigir_tipo(raiz / nome, diretorio=False)
+    _conferir_hash(_ler(raiz / SPEC), sha_spec, SPEC)
     _conferir_hash(_ler(raiz / REQUISITOS), SHA_REQUISITOS, REQUISITOS)
     pacote = raiz / "pacote"
     _conferir_nomes(pacote, {"lancador.py", "variante.json", "core"})
     _conferir_nomes(pacote / "core", {Path(nome).name for nome in FONTES if nome.startswith("core/")})
     for nome, (_, digest) in FONTES.items():
         _conferir_hash(_ler(pacote / nome), digest, nome)
-    if sha256(_ler(pacote / "variante.json")).hexdigest() not in VARIANTES.values():
-        raise ValueError("variante fora do inventário aprovado")
+    _conferir_hash(_ler(pacote / "variante.json"), VARIANTES[variante_esperada], "variante.json")
     return pacote
 
 
@@ -111,31 +128,94 @@ def preparar(repositorio: Path, destino: Path, variante: str) -> None:
         _conferir_diretorio(origem.parent)
         dados = _ler(origem).replace(b"\r\n", b"\n")
         insumos[Path("pacote") / nome] = _conferir_hash(dados, digest, nome)
+    sha_spec = _sha_spec_aprovado()
+    controles = {REQUISITOS: SHA_REQUISITOS, SPEC: sha_spec}
     for nome in CONTROLES:
         origem = repositorio / PASTA / nome
         _conferir_diretorio(origem.parent)
         dados = _ler(origem).replace(b"\r\n", b"\n")
-        insumos[Path(nome)] = _conferir_hash(dados, SHA_REQUISITOS, nome) if nome == REQUISITOS else dados
+        if nome in controles:
+            _conferir_hash(dados, controles[nome], nome)
+        insumos[Path(nome)] = dados
 
     destino.mkdir(mode=0o700)
     (destino / "pacote" / "core").mkdir(parents=True)
     for relativo, dados in insumos.items():
         with (destino / relativo).open("xb") as arquivo:
             arquivo.write(dados)
-    validar_arvore(destino)
+    validar_arvore(destino, variante, sha_spec=sha_spec)
+
+
+@contextmanager
+def _somente_leitura_windows(caminho: Path):
+    """Nega novas aberturas para escrita ou remoção enquanto o filho lê o arquivo."""
+    import ctypes
+    from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    abrir = kernel.CreateFileW
+    abrir.argtypes = [LPCWSTR, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE]
+    abrir.restype = HANDLE
+    fechar = kernel.CloseHandle
+    fechar.argtypes = [HANDLE]
+    fechar.restype = BOOL
+    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+    handle = abrir(str(caminho), 0x80000000, 1, None, 3, 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        if not fechar(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def construir(raiz: Path, variante: str) -> None:
+    """Entrada exclusiva do futuro build. A referência não vem da CLI nem da árvore."""
+    sha_spec = _sha_spec_aprovado()
+    pacote = validar_arvore(raiz, variante, sha_spec=sha_spec)
+    if raiz.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
+        raise ValueError("use a árvore preparada fora do checkout")
+    if sys.platform != "win32" or sys.version_info[:2] != (3, 12) or sys.prefix == sys.base_prefix:
+        raise ValueError("use uma venv Python 3.12 no Windows")
+
+    saida = raiz.parent / f"{variante}-build"
+    arquivos = [raiz / nome for nome in sorted(CONTROLES)]
+    arquivos.extend(pacote / nome for nome in (*FONTES, "variante.json"))
+    with ExitStack() as pilha:
+        for caminho in arquivos:
+            pilha.enter_context(_somente_leitura_windows(caminho))
+        # Revalidar após obter todos os handles. Nenhum código da árvore foi carregado.
+        validar_arvore(raiz, variante, sha_spec=sha_spec)
+        if _ler(raiz / "preparar.py") != _ler(Path(__file__)).replace(b"\r\n", b"\n"):
+            raise ValueError("preparador divergente do checkout")
+        saida.mkdir(mode=0o700)
+        subprocess.run(
+            [sys.executable, "-I", "-B", "-m", "PyInstaller",
+             "--workpath", str(saida / "work"), "--distpath", str(saida / "dist"),
+             str(raiz / SPEC), "--", variante, sha_spec],
+            cwd=saida, check=True,
+        )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--construir", action="store_true",
+                        help="Somente após autorização de build. Revalida uma árvore já preparada.")
     parser.add_argument("variante", choices=tuple(VARIANTES))
-    parser.add_argument("destino", type=Path, help="Diretório novo, com caminho absoluto fora do checkout.")
+    parser.add_argument("destino", type=Path, help="Caminho absoluto da árvore fora do checkout.")
     args = parser.parse_args()
     try:
+        if args.construir:
+            construir(args.destino, args.variante)
+            return
         preparar(Path(__file__).absolute().parents[2], args.destino, args.variante)
     except ValueError as erro:
         parser.error(str(erro))
+    except subprocess.CalledProcessError as erro:
+        parser.error(f"build recusado ou interrompido (saída {erro.returncode})")
     except OSError:
-        parser.error("não foi possível preparar a árvore sintética")
+        parser.error("não foi possível acessar ou proteger os insumos da homologação")
     print(f"Insumos da variante {args.variante} preparados e verificados.")
 
 

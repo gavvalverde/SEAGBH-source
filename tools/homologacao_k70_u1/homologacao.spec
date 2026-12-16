@@ -14,6 +14,10 @@ if (sys.platform != "win32" or sys.version_info[:2] != (3, 12)
         or sys.prefix == sys.base_prefix):
     raise SystemExit("Use uma venv CPython 3.12 no Windows AMD64.")
 
+# O preparador do checkout envia estes argumentos depois de validar o spec.
+if len(sys.argv) != 3:
+    raise SystemExit("Use a entrada de build do checkout revisado.")
+variante_esperada, sha_spec = sys.argv[1:]
 raiz = Path(SPECPATH)
 if not raiz.is_absolute() or ".." in raiz.parts or str(raiz).startswith(("\\\\", "//")):
     raise SystemExit("A árvore de homologação deve estar em caminho absoluto local.")
@@ -30,11 +34,11 @@ if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_file_attribut
     raise SystemExit("Validador de insumos em caminho não permitido.")
 with validador.open("rb") as arquivo:
     codigo = arquivo.read(65537)
-if sha256(codigo).hexdigest() != "3428f847b151a2e54be0cedf8ab33444a0b499b23fd8e65f8b6e8a2e981b7a05":
+if sha256(codigo).hexdigest() != "e4b4417e216ef3b2b7e918a513816d9e2fadc82ec65a5bd028ce3f73c4dc7913":
     raise SystemExit("Validador de insumos diverge da revisão aprovada.")
 escopo = {"__name__": "_insumos_k70_u1"}
 exec(compile(codigo, "preparar.py", "exec"), escopo)
-pacote = escopo["validar_arvore"](raiz)
+pacote = escopo["validar_arvore"](raiz, variante_esperada, sha_spec=sha_spec)
 
 for linha in (raiz / escopo["REQUISITOS"]).read_text(encoding="utf-8").splitlines():
     if linha and not linha.startswith("#"):
