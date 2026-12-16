@@ -457,6 +457,10 @@ class FirebaseAuthQtTests(unittest.TestCase):
 
     def test_publicacao_qt_descarta_hash_ao_reselecionar_falhar_ou_mudar_arquivo(self):
         from hashlib import sha256
+        from tools.distribuicao import fluxo
+
+        barreira = self.enterContext(patch.object(
+            fluxo, "conferir_publicacao", wraps=fluxo.conferir_publicacao))
         janela = self._janela_autenticada()
         pasta = Path(self.enterContext(tempfile.TemporaryDirectory()))
         primeiro, segundo = pasta / "primeiro.bin", pasta / "segundo.bin"
@@ -464,7 +468,7 @@ class FirebaseAuthQtTests(unittest.TestCase):
         segundo.write_bytes(b"fixture B")
         arquivo_ausente = pasta / "ausente.bin"
         selecoes = [(str(p), "") for p in (primeiro, segundo, arquivo_ausente, primeiro)]
-        selecoes += [("", ""), (str(segundo), "")]
+        selecoes += [("", ""), (str(segundo), ""), (str(segundo), "")]
         dig_a = sha256(b"fixture A").hexdigest()
         dig_b = sha256(b"fixture B").hexdigest()
 
@@ -486,6 +490,13 @@ class FirebaseAuthQtTests(unittest.TestCase):
             calcular.click()
             self.assertEqual(edit_sha.text(), dig_a)
             calcular.click()
+            self.assertEqual(edit_sha.text(), "")
+            calcular.click()
+            self.assertEqual(edit_sha.text(), dig_b)
+            # Arquivo inalterado e hash válido não bastam sem liberação SEG-01A.
+            publicar.click()
+            barreira.assert_called_once_with(segundo, "999.0.0", "https://example.invalid/arquivo", dig_b)
+            envio.assert_not_called()
             self.assertEqual(edit_sha.text(), "")
             calcular.click()
             self.assertEqual(edit_sha.text(), dig_b)
