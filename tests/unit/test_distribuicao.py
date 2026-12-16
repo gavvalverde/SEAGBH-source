@@ -1,11 +1,14 @@
 """SEG-01A. CArchive sintético, sem bootloader funcional, rede ou aplicativo."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path
 import struct
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -13,6 +16,7 @@ from unittest.mock import Mock, patch
 import zlib
 
 from tools.distribuicao import fluxo, politica
+from tools.distribuicao.windows import proteger_origens
 from tools.distribuicao.arquivo import inspecionar
 from tools.distribuicao.politica import (
     FONTES, MARCA, RECURSOS, VARIANTE, Identidade, Liberacao, Membro, Plano,
@@ -286,9 +290,9 @@ class BarreiraDistribuicao(unittest.TestCase):
                 self.assertRaisesRegex(Recusa, "executavel_divergente"):
             self.publicar()
 
-    def _construcao_simulada(self, saida):
+    def _construcao_simulada(self, saida, *, analisar_durante=None, empacotar_durante=None):
         dist = self.raiz / "dist"
-        dist.mkdir()
+        dist.mkdir(exist_ok=True)
         conf = {"distpath": str(dist)}
         analise = SimpleNamespace(scripts=[], pure=[], datas=[], binaries=[])
 
@@ -296,12 +300,21 @@ class BarreiraDistribuicao(unittest.TestCase):
             self.assertNotEqual(Path(entradas[0]).parent, self.raiz / "src")
             self.assertEqual({Path(n).name for n, _ in opcoes["datas"]},
                              {Path(n).name for n in RECURSOS} | {MARCA})
+            if analisar_durante:
+                analisar_durante(Path(entradas[0]), analise)
             return analise
 
         def escrever(*args, **kwargs):
             area = Path(conf["distpath"])
             self.assertNotEqual(area, dist)
+            if empacotar_durante:
+                empacotar_durante(area)
             (area / "SEAGBH.exe").write_bytes(saida)
+
+        if os.name != "nt":
+            # A simulação de build no Linux exercita o lote, sem alegar handles Windows.
+            contexto = self.enterContext(patch.object(fluxo, "proteger_origens"))
+            contexto.side_effect = lambda _: nullcontext(lambda __: None)
 
         ambiente = SimpleNamespace(platform="win32", version_info=(3, 12, 10), prefix="venv",
                                   base_prefix="python", maxsize=2**63-1)
@@ -315,11 +328,17 @@ class BarreiraDistribuicao(unittest.TestCase):
 
     def test_construcao_simulada_so_promove_resultado_inspecionado(self):
         recibo = self._construcao_simulada(self.original)
-        dist = self.raiz / "dist"
+        dist = self.raiz / "dist" / "equipalvo-validado"
         self.assertEqual((dist / "SEAGBH.exe").read_bytes(), self.original)
         self.assertIn(recibo.executavel_sha256, (dist / "inspecao-seg01a.json").read_text())
+        self.assertEqual(list(self.raiz.glob(".seg01a-*")), [])
         with self.assertRaisesRegex(Recusa, "publicacao_sem_liberacao"):
             self.publicar()
+        with patch.object(politica, "LIBERACAO", self.ref):
+            publicado = fluxo.conferir_publicacao(
+                dist / "SEAGBH.exe", self.id.versao, self.ref.url, recibo.executavel_sha256,
+            )
+        self.assertEqual(publicado, recibo)
 
     def test_construcao_simulada_contaminada_nao_promove_nada(self):
         # Um hook injetou uma entrada entre a Analysis e o empacotamento final.
@@ -341,6 +360,174 @@ class BarreiraDistribuicao(unittest.TestCase):
                 self.assertRaisesRegex(SystemExit, "build_sem_plano_aprovado"):
             exec(compile((raiz / "SEAGBH.spec").read_bytes(), "SEAGBH.spec", "exec"), escopo)
         construir.assert_not_called()
+
+    def _sem_promocao(self, *, limpeza_pendente=False):
+        self.assertEqual(list((self.raiz / "dist").iterdir()), [])
+        if not limpeza_pendente:
+            self.assertEqual(list(self.raiz.glob(".seg01a-*")), [])
+
+    def test_falha_ao_escrever_recibo_impede_promocao(self):
+        gravar = fluxo._gravar
+
+        def falhar(caminho, dados):
+            if caminho.suffix == ".json":
+                caminho.write_bytes(dados[:5])
+                raise OSError("fixture")
+            gravar(caminho, dados)
+
+        with patch.object(fluxo, "_gravar", side_effect=falhar), self.assertRaises(OSError):
+            self._construcao_simulada(self.original)
+        self._sem_promocao()
+
+    def test_falha_de_flush_impede_promocao(self):
+        with patch.object(os, "fsync", side_effect=OSError("fixture")), self.assertRaises(OSError):
+            self._construcao_simulada(self.original)
+        self._sem_promocao()
+
+    def test_copia_incompleta_ou_alterada_impede_promocao(self):
+        gravar = fluxo._gravar
+        for conteudo in (b"", b"X"*len(self.original)):
+            with self.subTest(tamanho=len(conteudo)):
+                def copiar(caminho, dados):
+                    return gravar(caminho, conteudo if caminho.suffix == ".exe" else dados)
+
+                with patch.object(fluxo, "_gravar", side_effect=copiar), \
+                        self.assertRaisesRegex(Recusa, "^copia_divergente$"):
+                    self._construcao_simulada(self.original)
+                self._sem_promocao()
+
+    def test_promocao_independe_de_suporte_a_hardlink(self):
+        with patch.object(os, "link", side_effect=OSError("sem suporte")) as link:
+            self._construcao_simulada(self.original)
+        link.assert_not_called()
+        self.assertEqual((self.raiz / "dist/equipalvo-validado/SEAGBH.exe").stat().st_nlink, 1)
+
+    def test_falha_de_rename_remove_lote_e_permite_tentar_de_novo(self):
+        with patch.object(Path, "rename", side_effect=PermissionError("fixture")), \
+                self.assertRaises(PermissionError):
+            self._construcao_simulada(self.original)
+        self._sem_promocao()
+        self._construcao_simulada(self.original)
+
+    def test_preexistente_preservado(self):
+        anterior = self.raiz / "dist/equipalvo-validado"
+        anterior.mkdir(parents=True)
+        arquivo = anterior / "SEAGBH.exe"
+        arquivo.write_bytes(b"anterior")
+        with self.assertRaisesRegex(Recusa, "^destino_nao_vazio$"):
+            self._construcao_simulada(self.original)
+        self.assertEqual(arquivo.read_bytes(), b"anterior")
+        self.assertEqual(list(anterior.iterdir()), [arquivo])
+
+    def test_falha_de_limpeza_do_build_antecede_promocao(self):
+        limpar = fluxo.shutil.rmtree
+
+        def falhar(caminho, *args, **kwargs):
+            if Path(caminho).name.startswith(".seg01a-build-"):
+                raise PermissionError("fixture")
+            return limpar(caminho, *args, **kwargs)
+
+        with patch.object(fluxo.shutil, "rmtree", side_effect=falhar), \
+                self.assertRaises(PermissionError):
+            self._construcao_simulada(self.original)
+        self._sem_promocao(limpeza_pendente=True)
+        self.assertEqual(list(self.raiz.glob(".seg01a-lote-*")), [])
+
+    def test_falha_de_limpeza_do_lote_fica_fora_de_dist(self):
+        limpar = fluxo.shutil.rmtree
+
+        def falhar(caminho, *args, **kwargs):
+            if Path(caminho).name.startswith(".seg01a-lote-"):
+                raise PermissionError("fixture")
+            return limpar(caminho, *args, **kwargs)
+
+        with (patch.object(fluxo.shutil, "rmtree", side_effect=falhar),
+              patch.object(Path, "rename", side_effect=PermissionError("fixture")),
+              self.assertRaisesRegex(Recusa, "^limpeza_lote_pendente$")):
+            self._construcao_simulada(self.original)
+        self._sem_promocao(limpeza_pendente=True)
+        self.assertEqual(len(list(self.raiz.glob(".seg01a-lote-*"))), 1)
+
+    @unittest.skipUnless(os.name == "nt", "compartilhamento de handles Windows")
+    def test_windows_fonte_e_dependencia_protegidas_durante_build(self):
+        dependencia = self.raiz / "externo.dll"
+        dependencia.write_bytes(b"inertes")
+        self.plano = replace(self.plano, analise={
+            ("binaries", "externo.dll"): ("BINARY", digest(b"inertes")),
+        })
+
+        def analisar(entrada, analise):
+            self.assertEqual(entrada.read_bytes(), self.fontes["main_qt.py"])
+            with self.assertRaises(PermissionError):
+                entrada.write_bytes(b"outro")
+            with self.assertRaises(PermissionError):
+                entrada.parent.rename(entrada.parent.with_name("movida"))
+            analise.binaries = [("externo.dll", str(dependencia), "BINARY")]
+
+        def empacotar(area):
+            codigo = """
+from pathlib import Path
+import sys
+
+for nome in sys.argv[1:]:
+    caminho = Path(nome)
+    for operacao in (caminho.unlink, lambda: caminho.write_bytes(b"outro"),
+                     lambda: caminho.rename(caminho.with_suffix(".movido"))):
+        try:
+            operacao()
+        except PermissionError:
+            continue
+        raise SystemExit("compartilhamento inesperado")
+"""
+            subprocess.run(
+                [sys.executable, "-I", "-B", "-S", "-c", codigo,
+                 str(dependencia), str(area / "src/main_qt.py")],
+                check=True, timeout=20, capture_output=True,
+            )
+
+        self._construcao_simulada(self.original, analisar_durante=analisar,
+                                   empacotar_durante=empacotar)
+        dependencia.write_bytes(b"liberada")
+        self.assertEqual(dependencia.read_bytes(), b"liberada")
+
+    @unittest.skipUnless(os.name == "nt", "compartilhamento de handles Windows")
+    def test_windows_escritor_preexistente_recusado_e_handles_liberados(self):
+        with self.exe.open("r+b"), proteger_origens() as proteger:
+            with self.assertRaises(PermissionError):
+                proteger(self.exe)
+        with proteger_origens() as proteger:
+            proteger(self.exe)
+            with self.assertRaises(PermissionError):
+                self.exe.rename(self.exe.with_suffix(".exe"))
+        self.exe.rename(self.exe.with_suffix(".exe"))
+
+    @unittest.skipUnless(os.name == "nt", "DACL Windows")
+    def test_windows_lote_e_arvore_privados(self):
+        def testar_acl(origem, *, lote=False):
+            # Exibe apenas um código de saída. SIDs de contas ficam no subprocesso.
+            comando = """
+$ErrorActionPreference='Stop'
+$proprietario=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$permitidos=@($proprietario,'S-1-3-4','S-1-5-18','S-1-5-32-544')
+foreach ($p in @('.', 'core', 'core/versao.py')) {
+    $acl=Get-Acl -LiteralPath $p
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $proprietario) {exit 1}
+    $regras=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+    if ($regras.Count -eq 0 -or
+        ($regras | Where-Object {$_.AccessControlType -eq 'Allow' -and
+                                 $_.IdentityReference.Value -notin $permitidos})) {exit 2}
+}
+"""
+            if lote:
+                comando = comando.replace("'core', 'core/versao.py'",
+                                          "'SEAGBH.exe', 'inspecao-seg01a.json'")
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", comando],
+                           cwd=origem, check=True, capture_output=True, timeout=20)
+
+        self._construcao_simulada(self.original, analisar_durante=lambda p, _: testar_acl(p.parent))
+        lote = self.raiz / "dist/equipalvo-validado"
+        # A mesma regra precisa ser mantida após o rename.
+        testar_acl(lote, lote=True)
 
 
 if __name__ == "__main__":

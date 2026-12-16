@@ -4,13 +4,15 @@ from __future__ import annotations
 import ast
 from dataclasses import asdict
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 
 from . import politica
 from .arquivo import Registro, inspecionar, validar_plano
+from .windows import proteger_origens
 from .politica import (
     FONTES, MARCA, RECURSOS, Plano, Recusa, canonico, conferir_tipo, digest,
     exigir, ler, nome_seguro,
@@ -69,7 +71,7 @@ def preparar(raiz: Path, pasta: Path, plano: Plano, commit: str):
     conferir_arvore(pasta, plano)
 
 
-def conferir_analise(analise, plano: Plano):
+def conferir_analise(analise, plano: Plano, *, proteger=None):
     """Exige cada entrada da Analysis, inclusive módulos e arquivos de hooks."""
     vistos = set()
     for grupo in ("scripts", "pure", "binaries", "datas"):
@@ -79,13 +81,35 @@ def conferir_analise(analise, plano: Plano):
             esperado, sha = plano.analise[chave]
             exigir(tipo == esperado and tipo in {
                 "DATA", "BINARY", "EXTENSION", "PYMODULE", "PYSOURCE",
-            } and origem and digest(ler(Path(origem))) == sha, "origem_hook_divergente")
+            } and origem, "origem_hook_divergente")
+            caminho = Path(origem)
+            if proteger is not None:
+                proteger(caminho)
+            exigir(digest(ler(caminho)) == sha, "origem_hook_divergente")
             vistos.add(chave)
     exigir(vistos == set(plano.analise), "analise_incompleta")
 
 
+def _gravar(caminho: Path, dados: bytes):
+    with caminho.open("xb") as arquivo:
+        exigir(arquivo.write(dados) == len(dados), "escrita_incompleta")
+        arquivo.flush()
+        os.fsync(arquivo.fileno())
+
+
+def _montar_lote(artefato: Path, lote: Path, plano: Plano) -> Registro:
+    registro = inspecionar(artefato, plano)
+    dados = ler(artefato)
+    exigir(digest(dados) == registro.executavel_sha256, "executavel_alterado")
+    copia = lote / "SEAGBH.exe"
+    _gravar(copia, dados)
+    exigir(digest(ler(copia)) == registro.executavel_sha256, "copia_divergente")
+    _gravar(lote / "inspecao-seg01a.json", canonico(asdict(registro)))
+    return registro
+
+
 def construir(raiz: Path, analysis, pyz, exe, conf: dict) -> Registro:
-    """Entrada exclusiva do spec. O EXE só é gerado na área privada de inspeção."""
+    """Publica o par EXE/recibo em uma única mudança de nome de diretório."""
     plano = politica.PLANO_BUILD
     exigir(plano is not None, "build_sem_plano_aprovado")
     exigir(sys.platform == "win32" and (3, 12, 4) <= sys.version_info[:3] < (3, 13)
@@ -97,36 +121,43 @@ def construir(raiz: Path, analysis, pyz, exe, conf: dict) -> Registro:
     destino = Path(conf["distpath"])
     conferir_tipo(destino, pasta=True)
     exigir(not any(destino.iterdir()), "destino_nao_vazio")
-    # A quarentena não aparece dentro da pasta de distribuição.
-    with TemporaryDirectory(dir=destino.parent, prefix="seg01a-") as tmp:
-        area = Path(tmp)
-        pasta = area / "src"
-        preparar(raiz, pasta, plano, commit)
-        datas = [(str(pasta / n), str(Path(n).parent)) for n in (*RECURSOS, MARCA)]
-        a = analysis([str(pasta / "main_qt.py")], pathex=[str(pasta)], datas=datas,
-                     binaries=[], hookspath=[], runtime_hooks=[], optimize=0)
-        conferir_arvore(pasta, plano)
-        conferir_analise(a, plano)
-        anterior = conf["distpath"]
+    # CPython 3.12.4+ aplica DACL restrita ao mkdir 0700 de mkdtemp.
+    lote = Path(mkdtemp(dir=destino.parent, prefix=".seg01a-lote-"))
+    try:
+        with TemporaryDirectory(dir=destino.parent, prefix=".seg01a-build-") as tmp:
+            area = Path(tmp)
+            pasta = area / "src"
+            preparar(raiz, pasta, plano, commit)
+            datas = [(str(pasta / n), str(Path(n).parent)) for n in (*RECURSOS, MARCA)]
+            with proteger_origens(area) as proteger:
+                for nome in (*FONTES, *RECURSOS, MARCA):
+                    proteger(pasta / nome)
+                conferir_arvore(pasta, plano)
+                a = analysis([str(pasta / "main_qt.py")], pathex=[str(pasta)],
+                             datas=datas, binaries=[], hookspath=[], runtime_hooks=[], optimize=0)
+                conferir_arvore(pasta, plano)
+                conferir_analise(a, plano, proteger=proteger)
+                anterior = conf["distpath"]
+                try:
+                    conf["distpath"] = str(area)
+                    exe(pyz(a.pure), a.scripts, a.binaries, a.datas, [],
+                        name="SEAGBH", icon=[str(pasta / RECURSOS[0])], upx=False, console=False)
+                finally:
+                    conf["distpath"] = anterior
+                conferir_arvore(pasta, plano)
+            registro = _montar_lote(area / "SEAGBH.exe", lote, plano)
+
+        # A limpeza do build já terminou. O Windows recusa substituir um destino existente.
+        conferir_tipo(destino, pasta=True)
+        exigir(not any(destino.iterdir()), "destino_nao_vazio")
+        lote.rename(destino / "equipalvo-validado")
+    except BaseException:
         try:
-            conf["distpath"] = str(area)
-            exe(pyz(a.pure), a.scripts, a.binaries, a.datas, [],
-                name="SEAGBH", icon=[str(pasta / RECURSOS[0])], upx=False, console=False)
-        finally:
-            conf["distpath"] = anterior
-        artefato = area / "SEAGBH.exe"
-        registro = inspecionar(artefato, plano)
-        # Não substitui um resultado anterior. O recibo não concede publicação.
-        with (destino / "inspecao-seg01a.json").open("xb") as recibo:
-            recibo.write(canonico(asdict(registro)))
-        # Não promover pelo nome inspecionado se o produtor o tiver trocado.
-        copia = area / "aprovado.bin"
-        dados = ler(artefato)
-        exigir(digest(dados) == registro.executavel_sha256, "executavel_alterado")
-        with copia.open("xb") as arquivo:
-            arquivo.write(dados)
-        os.link(copia, destino / "SEAGBH.exe")
-        return registro
+            shutil.rmtree(lote)
+        except OSError as erro:
+            raise Recusa("limpeza_lote_pendente") from erro
+        raise
+    return registro
 
 
 def conferir_publicacao(caminho: Path, versao: str, url: str, sha: str) -> Registro:
