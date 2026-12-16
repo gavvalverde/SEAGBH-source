@@ -1701,6 +1701,23 @@ class GerenciamentoClientes(QWidget):
                 info_label.setText("Versão, URL HTTPS e SHA-256 válido são obrigatórios.")
                 info_label.setStyleSheet("color: #F87171; background: transparent;")
                 return
+            # SEG-01A: nenhum envio sem inspeção e referência independente.
+            try:
+                if __package__:
+                    from .distribuicao.fluxo import conferir_publicacao
+                else:
+                    from distribuicao.fluxo import conferir_publicacao
+                registro = conferir_publicacao(
+                    Path(arquivo_homologado), dados["version"], dados["url"], dados["sha256"]
+                )
+                if registro.executavel_sha256 != dados["sha256"]:
+                    raise ValueError("resultado_divergente")
+            except Exception:
+                arquivo_homologado = None
+                edit_sha256.clear()
+                info_label.setText("Publicação bloqueada. Verifique a aprovação e a integridade do executável.")
+                info_label.setStyleSheet("color: #F87171; background: transparent;")
+                return
             ok = _firebase_put("updates/latest", dados)
             if ok:
                 dlg.accept()
