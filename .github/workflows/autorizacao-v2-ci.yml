@@ -1,0 +1,79 @@
+name: SEG-01B.2 | Autorização v2 offline
+
+on:
+  pull_request:
+    branches: [main, feat/seg-01b1-reconciliacao-offline]
+    paths:
+      - "tools/autorizacao_v2/**"
+      - "tools/reconciliacao/**"
+      - "src/core/historico_licencas.py"
+      - "src/core/_pasta_historico.py"
+      - "src/core/_acl_historico_windows.py"
+      - "tests/unit/test_autorizacao_v2.py"
+      - "tests/unit/test_reconciliacao_laboratorio.py"
+      - "tests/unit/test_historico_licencas.py"
+      - "tests/requirements-autorizacao-v2.txt"
+      - ".github/workflows/autorizacao-v2-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  autorizacao:
+    name: SEG-01B.2 offline (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/autorizacao_v2/
+            /tools/reconciliacao/
+            /src/core/__init__.py
+            /src/core/historico_licencas.py
+            /src/core/_pasta_historico.py
+            /src/core/_acl_historico_windows.py
+            /tests/__init__.py
+            /tests/unit/__init__.py
+            /tests/unit/test_historico_licencas.py
+            /tests/unit/test_reconciliacao_laboratorio.py
+            /tests/unit/test_autorizacao_v2.py
+            /tests/requirements-autorizacao-v2.txt
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Instalar wheels aprovados e executar apenas fixtures
+        shell: python
+        run: |
+          import os, subprocess, sys, tempfile
+          from pathlib import Path
+
+          if sys.version_info[:2] != (3, 12) or sys.maxsize <= 2**32:
+              raise SystemExit("CPython 3.12 AMD64 necessário")
+          print(sys.version, flush=True)
+          for nome in ["historico_chaves.json", "historico_excluidos.json"]:
+              if (Path("tools") / nome).exists():
+                  raise SystemExit("Histórico operacional fora do checkout esparso")
+          env = {k: v for k, v in os.environ.items()
+                 if k.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "SYSTEMDRIVE", "LOCALAPPDATA",
+                                  "TEMP", "TMP", "TMPDIR"}}
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as area:
+              subprocess.run([sys.executable, "-B", "-m", "venv", area], check=True, env=env)
+              py = str(Path(area) / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+              subprocess.run([py, "-B", "-m", "pip", "--isolated", "--disable-pip-version-check",
+                              "--no-cache-dir", "--no-input", "install", "--only-binary=:all:",
+                              "--require-hashes", "--index-url", "https://pypi.org/simple",
+                              "-r", "tests/requirements-autorizacao-v2.txt"], env=env, check=True)
+              subprocess.run([py, "-B", "-m", "pip", "check"], env=env, check=True)
+              subprocess.run([py, "-B", "-W", "error::ResourceWarning", "-m", "unittest", "-v",
+                              "tests.unit.test_autorizacao_v2", "tests.unit.test_reconciliacao_laboratorio",
+                              "tests.unit.test_historico_licencas"], env=env, check=True)
