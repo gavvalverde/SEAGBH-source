@@ -232,6 +232,12 @@ class HistoricoLicencas:
                 raise ErroHistorico("migracao_pendente")
             yield conexao
 
+    @contextmanager
+    def snapshot_para_reconciliacao(self):
+        """Leitura consistente dos dois grupos, estáveis até o fim da derivação."""
+        with self._historico(gravar=True) as conexao:
+            yield _ler(conexao, False), _ler(conexao, True)
+
     def ler_ativos(self) -> list[dict]:
         with self._historico() as conexao:
             return _ler(conexao, False)
