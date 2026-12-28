@@ -93,23 +93,28 @@ class AutoridadeLicenciamentoLab:
 
     def cadastrar_licenca(self, *, empresa, licenca, plano, limite, inicio, fim):
         """Decisão administrativa sintética. Não aceita direitos do dispositivo."""
+        with self.registro.transacao(gravar=True) as d:
+            self._raiz_atual(d)
+            self._agora(d)
+            self._cadastrar_licenca(d, empresa=empresa, licenca=licenca, plano=plano,
+                                   limite=limite, inicio=inicio, fim=fim)
+
+    def _cadastrar_licenca(self, d, *, empresa, licenca, plano, limite, inicio, fim):
+        """Operação interna sob a transação da autoridade, compartilhada com E.1."""
         p._exigir(p._uuid(empresa) and p._uuid(licenca) and type(plano) is str
                   and plano in p._PLANOS and p._inteiro(limite, 2000)
                   and p._inteiro(inicio)
                   and ((plano == "vitalicio" and fim is None)
                        or (plano != "vitalicio" and p._inteiro(fim) and inicio < fim)),
                   "licenca_invalida")
-        with self.registro.transacao(gravar=True) as d:
-            self._raiz_atual(d)
-            self._agora(d)
-            p._exigir(licenca not in d["licencas"] and len(d["licencas"]) < _MAX_ITENS,
-                      "licenca_duplicada_ou_limite")
-            d["licencas"][licenca] = {
-                "empresa": empresa, "licenca": licenca, "plano": plano,
-                "limite": limite, "inicio": inicio, "fim": fim, "revisao": 1,
-                "direitos": ["equipalvo:uso"], "terminal": False, "dispositivos": {},
-                "revogada_em": None, "regularizar_ate": None,
-            }
+        p._exigir(licenca not in d["licencas"] and len(d["licencas"]) < _MAX_ITENS,
+                  "licenca_duplicada_ou_limite")
+        d["licencas"][licenca] = {
+            "empresa": empresa, "licenca": licenca, "plano": plano,
+            "limite": limite, "inicio": inicio, "fim": fim, "revisao": 1,
+            "direitos": ["equipalvo:uso"], "terminal": False, "dispositivos": {},
+            "revogada_em": None, "regularizar_ate": None,
+        }
 
     def _licenca(self, d, licenca):
         p._exigir(p._uuid(licenca) and licenca in d["licencas"], "licenca_desconhecida")
@@ -126,20 +131,24 @@ class AutoridadeLicenciamentoLab:
 
     def cadastrar_dispositivo(self, licenca, dispositivo, publica):
         """Pré-vínculo administrativo; conhecer UUID ou gerar chave não cadastra ninguém."""
-        p._exigir(p._uuid(dispositivo) and type(publica) is bytes and len(publica) == 32,
-                  "dispositivo_invalido")
         with self.registro.transacao(gravar=True) as d:
             self._raiz_atual(d)
             agora = self._agora(d)
-            l = self._licenca(d, licenca)
-            self._ativa(l, agora)
-            p._exigir(l.get("regularizar_ate") is None, "regularizacao_sem_nova_vaga")
-            ds = l["dispositivos"]
-            p._exigir(dispositivo not in ds and len(ds) < _MAX_ITENS
-                      and all(x["publica"] != publica.hex() for x in ds.values()),
-                      "dispositivo_duplicado_ou_limite")
-            ds[dispositivo] = {"publica": publica.hex(), "ativacao": None, "revisao": 0,
-                               "estado": None, "digest": None}
+            self._cadastrar_dispositivo(d, agora, licenca, dispositivo, publica)
+
+    def _cadastrar_dispositivo(self, d, agora, licenca, dispositivo, publica):
+        """Operação interna sob a transação da autoridade."""
+        p._exigir(p._uuid(dispositivo) and type(publica) is bytes and len(publica) == 32,
+                  "dispositivo_invalido")
+        l = self._licenca(d, licenca)
+        self._ativa(l, agora)
+        p._exigir(l.get("regularizar_ate") is None, "regularizacao_sem_nova_vaga")
+        ds = l["dispositivos"]
+        p._exigir(dispositivo not in ds and len(ds) < _MAX_ITENS
+                  and all(x["publica"] != publica.hex() for x in ds.values()),
+                  "dispositivo_duplicado_ou_limite")
+        ds[dispositivo] = {"publica": publica.hex(), "ativacao": None, "revisao": 0,
+                           "estado": None, "digest": None}
 
     def _dispositivo(self, l, dispositivo):
         p._exigir(p._uuid(dispositivo) and dispositivo in l["dispositivos"],
