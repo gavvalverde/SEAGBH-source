@@ -185,5 +185,153 @@ class AutoridadeTest(unittest.TestCase):
         self.verificar(self.a.responder(*self.pedido(did, chave)), did)
 
 
+    def manifesto(self, chaves, revisao):
+        kid, raiz = self.chaves["confianca"]
+        doc = {"v": 2, "tipo": "confianca", "autoridade": self.raiz.autoridade, "kid": kid,
+               "emitida_em": self.t, "expira_em": self.t+864000, "revisao": revisao,
+               "chaves": [{"kid": k, "papel": papel, "publica": c.public_key().public_bytes_raw().hex(),
+                           "inicio": self.t, "fim": self.t+864000}
+                          for papel, (k, c) in chaves.items() if papel != "confianca"]}
+        corpo = p._canonico(doc)
+        return b"EQ2."+p._b64(corpo)+b"."+p._b64(raiz.sign(b"Equipalvo/v2/confianca\0"+corpo))
+
+    def novas_chaves(self):
+        return {papel: (str(uuid4()), Ed25519PrivateKey.generate())
+                for papel in p.TIPOS if papel != "confianca"}
+
+    def negativa(self, pacote, did, estado, manifesto=None):
+        return p.verificar_negativa(raiz=self.raiz, contexto=self.a.referencia(self.licenca, did),
+                                    confianca=manifesto or pacote.confianca, estado=estado)
+
+    def test_regularizacao_nao_estende_prazo_nem_reserva(self):
+        did, chave = self.dispositivo()
+        outro, _ = self.dispositivo()
+        pacote = self.a.responder(*self.pedido(did, chave))
+        self.t += 100
+        r = self.t
+        prazo = self.a.regularizar(self.licenca)
+        self.assertEqual(prazo, r+86400)
+        self.t += 5
+        self.assertEqual(self.a.regularizar(self.licenca), prazo)
+        with self.assertRaisesRegex(p.Recusa, "estado_desatualizado"):
+            self.verificar(pacote, did)
+        with self.assertRaisesRegex(p.Recusa, "regularizacao_sem_nova_vaga"):
+            self.a.iniciar(self.licenca, outro)
+        estado = self.a.publicar_estado(self.licenca, did)
+        n = self.negativa(pacote, did, estado)
+        self.assertEqual((n.situacao, n.revogada_em, n.regularizar_ate),
+                         ("regularizacao", r, prazo))
+        novo = self.a.responder(*self.pedido(did, chave))
+        self.assertEqual(self.verificar(novo, did).valida_ate, prazo)
+        self.t = prazo
+        with self.assertRaisesRegex(p.Recusa, "bloqueio_terminal"):
+            self.a.iniciar(self.licenca, did)
+        with self.assertRaisesRegex(p.Recusa, "bloqueio_terminal"):
+            self.verificar(novo, did)
+        terminal = self.a.publicar_estado(self.licenca, did)
+        self.assertEqual(self.negativa(pacote, did, terminal).situacao, "revogada")
+
+    def test_publicacao_negativa_falha_e_recupera_sem_conceder(self):
+        did, chave = self.dispositivo()
+        pacote = self.a.responder(*self.pedido(did, chave))
+        self.t += 1
+        falha = self.replica(lambda *args: b"")
+        falha.revogar(self.licenca)
+        with self.assertRaisesRegex(p.Recusa, "assinatura_invalida"):
+            falha.publicar_estado(self.licenca, did)
+        with self.assertRaisesRegex(p.Recusa, "bloqueio_terminal"):
+            self.verificar(pacote, did)
+        est = self.a.publicar_estado(self.licenca, did)
+        n = self.negativa(pacote, did, est)
+        self.assertEqual(n.situacao, "revogada")
+        self.assertEqual(n.revogada_em, self.t)
+        self.assertEqual(n.revisao, 2)
+        with self.assertRaisesRegex(p.Recusa, "referencia_divergente"):
+            self.negativa(pacote, did, pacote.estado)
+
+    def test_negativa_publicada_para_todas_ativacoes(self):
+        outra_licenca = str(uuid4())
+        self.a.cadastrar_licenca(empresa=self.empresa, licenca=outra_licenca, plano="vitalicio",
+                                 limite=2, inicio=self.t, fim=None)
+        self.licenca = outra_licenca
+        pares = [self.dispositivo(), self.dispositivo()]
+        pacotes = [self.a.responder(*self.pedido(*x)) for x in pares]
+        self.a.revogar(self.licenca)
+        for (did, _), pacote in zip(pares, pacotes):
+            estado = self.a.publicar_estado(self.licenca, did)
+            self.assertEqual(self.negativa(pacote, did, estado).situacao, "revogada")
+
+    def test_rotacao_corta_desafios_e_emissao_antiga(self):
+        did, chave = self.dispositivo()
+        pacote = self.a.responder(*self.pedido(did, chave))
+        pendente = self.pedido(did, chave)
+        antigas = self.chaves.copy()
+        novas = self.novas_chaves()
+        self.t += 1
+        manifesto = self.manifesto(novas, 2)
+        self.a.rotacionar(manifesto)
+        with self.assertRaisesRegex(p.Recusa, "desafio_invalido"):
+            self.a.responder(*pendente)
+        with self.assertRaisesRegex(p.Recusa, "referencia_divergente"):
+            self.verificar(pacote, did)
+        pedido = self.pedido(did, chave)
+        # Réplica de custódia obsoleta devolve assinatura do material antigo.
+        obsoleta = self.replica(lambda papel, kid, msg: antigas[papel][1].sign(msg))
+        with self.assertRaisesRegex(p.Recusa, "assinatura_invalida"):
+            obsoleta.responder(*pedido)
+        self.chaves.update(novas)
+        novo = self.a.responder(*pedido)
+        self.assertEqual(self.verificar(novo, did).revisao_estado, 2)
+        self.assertEqual(novo.confianca, manifesto)
+
+    def test_rotacao_recusa_reuso_e_revisao(self):
+        antigas = {k: v for k, v in self.chaves.items() if k != "confianca"}
+        novas = self.novas_chaves()
+        with self.assertRaisesRegex(p.Recusa, "revisao_divergente"):
+            self.a.rotacionar(self.manifesto(novas, 3))
+        with self.assertRaisesRegex(p.Recusa, "chave_reutilizada"):
+            self.a.rotacionar(self.manifesto(antigas, 2))
+        self.a.rotacionar(self.manifesto(novas, 2))
+        with self.assertRaisesRegex(p.Recusa, "chave_reutilizada"):
+            self.a.rotacionar(self.manifesto(antigas, 3))
+        alternativas = self.novas_chaves()
+        alternativas["estado"] = (str(uuid4()), antigas["estado"][1])
+        with self.assertRaisesRegex(p.Recusa, "chave_reutilizada"):
+            self.a.rotacionar(self.manifesto(alternativas, 3))
+
+    def test_recuperar_manifesto_expirado_preserva_negativa(self):
+        did, chave = self.dispositivo()
+        pacote = self.a.responder(*self.pedido(did, chave))
+        self.a.revogar(self.licenca)
+        self.t += 864000
+        with self.assertRaisesRegex(p.Recusa, "confianca_expirada"):
+            self.a.publicar_estado(self.licenca, did)
+        novas = self.novas_chaves()
+        manifesto = self.manifesto(novas, 2)
+        self.a.rotacionar(manifesto)
+        self.chaves.update(novas)
+        estado = self.a.publicar_estado(self.licenca, did)
+        self.assertEqual(self.negativa(pacote, did, estado, manifesto).situacao, "revogada")
+        with self.assertRaisesRegex(p.Recusa, "bloqueio_terminal"):
+            self.a.iniciar(self.licenca, did)
+
+    def test_negativa_adulterada_e_sem_referencia(self):
+        did, chave = self.dispositivo()
+        pacote = self.a.responder(*self.pedido(did, chave))
+        self.a.revogar(self.licenca)
+        estado = self.a.publicar_estado(self.licenca, did)
+        partes = estado.split(b".")
+        sig = bytearray(p._decodificar(partes[2]))
+        sig[0] ^= 1
+        partes[2] = p._b64(bytes(sig))
+        with self.assertRaisesRegex(p.Recusa, "assinatura_invalida"):
+            self.negativa(pacote, did, b".".join(partes))
+        self.t += p.MAX_OFFLINE
+        with self.assertRaisesRegex(p.Recusa, "negativa_invalida"):
+            self.negativa(pacote, did, estado)
+        novo = self.a.publicar_estado(self.licenca, did)
+        self.assertEqual(self.negativa(pacote, did, novo).situacao, "revogada")
+
+
 if __name__ == "__main__":
     unittest.main()
