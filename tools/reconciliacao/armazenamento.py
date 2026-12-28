@@ -8,7 +8,7 @@ from src.core._pasta_historico import PastaHistorico, caminho_privado
 from src.core.historico_licencas import ErroHistorico, HistoricoLicencas
 
 from .modelo import (
-    ESTADOS, MOTIVOS, ErroReconciliacao, agrupar_confirmacoes, classificar,
+    ESTADOS, MOTIVOS, IDADE_MAXIMA, ErroReconciliacao, agrupar_confirmacoes, classificar,
     construir_evidencia, exigir, relatorio, validar_historicos_sinteticos,
 )
 
@@ -142,6 +142,32 @@ class ReconciliacaoLaboratorio:
                     _persistir(conn, evidencia, decisoes, hash_confirmacoes)
                     resultado = _ler_relatorio(conn, evidencia.revisao)
             return resultado
+        except ErroHistorico:
+            raise ErroReconciliacao("historico_indisponivel") from None
+
+    @contextmanager
+    def candidato_atual(self, historico: HistoricoLicencas, snapshot, *, lid, agora):
+        """Entrega apenas o caso elegível vigente enquanto as origens estão protegidas."""
+        try:
+            with historico.snapshot_para_reconciliacao() as (ativos, excluidos), self._transacao() as conn:
+                lote = conn.execute(
+                    "SELECT revisao, agora, hash_lote FROM lotes ORDER BY revisao DESC LIMIT 1"
+                ).fetchone()
+                exigir(lote is not None, "lote_ausente")
+                revisao, avaliado_em, digest = lote
+                evidencia = construir_evidencia(ativos, excluidos, snapshot,
+                                                 revisao_lote=revisao, agora=avaliado_em)
+                exigir(evidencia.hash_lote == digest and snapshot.autenticado_na_simulacao and
+                       agora >= avaliado_em and 0 <= agora - snapshot.observado_em < IDADE_MAXIMA,
+                       "evidencia_desatualizada")
+                caso = next((item for item in evidencia.casos if item.id == lid), None)
+                estado = conn.execute(
+                    "SELECT estado, evidencia FROM casos WHERE revisao=? AND id=?", (revisao, lid)
+                ).fetchone()
+                exigir(caso is not None and estado == ("elegivel", caso.evidencia_sha256)
+                       and not conn.execute("SELECT 1 FROM bloqueios WHERE id=?", (lid,)).fetchone(),
+                       "candidato_indisponivel")
+                yield evidencia, caso
         except ErroHistorico:
             raise ErroReconciliacao("historico_indisponivel") from None
 
