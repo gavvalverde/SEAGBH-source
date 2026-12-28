@@ -5,13 +5,17 @@ on:
     branches: [main]
     paths:
       - "tools/licenciamento_v2/**"
-      - "tools/autoridade_lab/armazenamento.py"
-      - "tools/autorizacao_v2/protocolo.py"
+      - "tools/autoridade_lab/**"
+      - "tools/autorizacao_v2/**"
+      - "tools/reconciliacao/**"
+      - "src/core/historico_licencas.py"
       - "src/core/_pasta_historico.py"
       - "src/core/_acl_historico_windows.py"
       - "tests/unit/test_autoridade_licenciamento_v2.py"
       - "tests/unit/test_cliente_licenciamento_v2.py"
       - "tests/unit/test_identidade_licenciamento_v2.py"
+      - "tests/unit/test_migracao_licenciamento_v2.py"
+      - "tests/unit/test_autoridade_lab.py"
       - "tests/unit/test_protocolo_licenca_v2.py"
       - "tests/requirements-autorizacao-v2.txt"
       - ".github/workflows/autoridade-licenciamento-ci.yml"
@@ -19,13 +23,17 @@ on:
     branches: [main]
     paths:
       - "tools/licenciamento_v2/**"
-      - "tools/autoridade_lab/armazenamento.py"
-      - "tools/autorizacao_v2/protocolo.py"
+      - "tools/autoridade_lab/**"
+      - "tools/autorizacao_v2/**"
+      - "tools/reconciliacao/**"
+      - "src/core/historico_licencas.py"
       - "src/core/_pasta_historico.py"
       - "src/core/_acl_historico_windows.py"
       - "tests/unit/test_autoridade_licenciamento_v2.py"
       - "tests/unit/test_cliente_licenciamento_v2.py"
       - "tests/unit/test_identidade_licenciamento_v2.py"
+      - "tests/unit/test_migracao_licenciamento_v2.py"
+      - "tests/unit/test_autoridade_lab.py"
       - "tests/unit/test_protocolo_licenca_v2.py"
       - "tests/requirements-autorizacao-v2.txt"
       - ".github/workflows/autoridade-licenciamento-ci.yml"
@@ -51,16 +59,18 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /tools/licenciamento_v2/
-            /tools/autoridade_lab/__init__.py
-            /tools/autoridade_lab/armazenamento.py
-            /tools/autorizacao_v2/__init__.py
-            /tools/autorizacao_v2/protocolo.py
+            /tools/autoridade_lab/
+            /tools/autorizacao_v2/
+            /tools/reconciliacao/
+            /src/core/historico_licencas.py
             /src/core/__init__.py
             /src/core/_pasta_historico.py
             /src/core/_acl_historico_windows.py
             /tests/unit/test_autoridade_licenciamento_v2.py
             /tests/unit/test_cliente_licenciamento_v2.py
             /tests/unit/test_identidade_licenciamento_v2.py
+            /tests/unit/test_migracao_licenciamento_v2.py
+            /tests/unit/test_autoridade_lab.py
             /tests/__init__.py
             /tests/unit/__init__.py
             /tests/unit/test_protocolo_licenca_v2.py
@@ -95,4 +105,5 @@ jobs:
               subprocess.run([py, "-B", "-W", "error::ResourceWarning", "-m", "unittest", "-v",
                               "tests.unit.test_protocolo_licenca_v2", "tests.unit.test_autoridade_licenciamento_v2",
                               "tests.unit.test_cliente_licenciamento_v2",
-                              "tests.unit.test_identidade_licenciamento_v2"], env=env, check=True)
+                              "tests.unit.test_identidade_licenciamento_v2",
+                              "tests.unit.test_migracao_licenciamento_v2"], env=env, check=True)
