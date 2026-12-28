@@ -1,0 +1,19 @@
+# SEG-02D.1 · Cliente v2 experimental
+
+Fora da distribuição, sem chamada pela UI e sem alteração de src/core/licenca.py. Uma instalação/ativação por registro, com identidade e raiz provisionadas externamente. O cliente recebe a referência autenticada por canal independente do pacote; não a deriva de bytes enviados pelo usuário. O relógio é injetado e confiável neste laboratório. A referência online precisa corresponder ao mesmo segundo UTC observado pelo cliente, simplificação deliberada; a integração real precisa autenticar resposta, frescor, desafio e tempo, sem confiar no relógio local.
+
+## Máquina de estados
+
+Provisionamento explícito fixa identidade, raiz e piso 2. Nunca recria automaticamente ao faltar banco. Não há caminho de fallback para HMAC. A futura integração deve determinar o piso por referência independente do backup, inclusive quando o registro faltar; este módulo não modifica o legado ou impede que um chamador externo o utilize. O digest da chave de posse é dado provisionado; prova de posse local e custódia persistente ficam em D.2.
+
+Sincronização recebe Contexto confiável e os cinco envelopes ou negativa isolada. Ambas as referências devem ser monotônicas (revisão maior ou revisão igual com digest igual); conflito/regressão recusa. O contexto vincula identidade completa e raiz. Pisos novos e bloqueio terminal indicado pelo canal confiável são registrados mesmo se pacote incompleto, assinatura inválida ou autorização ausente. Negativa assinada é verificada antes do conjunto positivo. Bloqueio terminal é irreversível neste registro; regularização conserva menor prazo observado, não permite retornar ao estado ativo e não estende a janela. Na expiração da regularização o bloqueio terminal é persistido. Não se concede acesso com negativa isolada. Toda sincronização recusada após leitura válida de tempo e registro invalida o cache anterior. Não tratar recusa como indisponibilidade de rede.
+
+Offline revalida assinaturas, identidade, referências exatas e prazos do pacote armazenado. Somente o integrador decide que houve indisponibilidade real; não há rede aqui. Janela máxima de 72h e regularização até 24h, além dos limites comercial, ativação e confiança. Avança o piso de tempo também em recusas de verificação, inclusive expiração; erros de commit não retornam evidência positiva. A proteção temporal depende do relógio confiável injetado. Uma referência online falsificada por um chamador não confiável pode causar bloqueio; API interna não substitui autenticação. O resultado é evidência pontual, não sessão ou autorização de UI.
+
+## Persistência e limites
+
+Reutiliza RegistroAutoridade em duas áreas privadas dedicadas, identidade lab-seg02d-UUID de ativação, sem compartilhar base administrativa. A referência local simulada e o espelho usam a estrutura existente com namespace cliente; ambas precisam coincidir. Commit de referência antes de espelho; recuperação explícita de espelho atrasado, nenhuma liberação antes dos commits. Cache contém apenas envelopes assinados e metadados públicos, sem material privado. Backup somente do espelho não reabre estado; rollback conjunto continua indetectável. Não é armazenamento protegido por TPM/serviço externo, nem comprova resistência a administrador hostil, perda de energia ou adulteração coordenada. SEG-02D.2/E deve tratar identidade persistente, canal autenticado, armazenamento externo e bootstrap/migração antes de habilitar a UI.
+
+## Validação
+
+Matriz existente de Windows/Ubuntu, CPython 3.12 e wheels fixadas por hash. Fixtures da autoridade C.1/C.2 com chaves efêmeras; 14 métodos novos de cliente. Testa estado persistente após recriar objeto, regularização e revogação sem autorização, falha de commit, restauração via SQLite backup, relógio regressivo após expiração, referência obsoleta/conflitante, rotação, falta de registro e ausência de fallback. Nenhum serviço operacional.
