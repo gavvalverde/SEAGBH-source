@@ -93,29 +93,68 @@ class MigracaoLicenciamentoLab:
                   and type(publica) is bytes and len(publica) == 32,
                   "destino_invalido")
         a = self.destino
-        with self.origem._registro.transacao() as o, a.registro.transacao(gravar=True) as d:
+        # Fase 1: fixa o destino na decisão consumida ANTES de materializá-lo.
+        # Se o destino for restaurado integralmente, a origem preserva a escolha.
+        with self.origem._registro.transacao(gravar=True) as o, a.registro.transacao() as d:
             a._raiz_atual(d)
             agora = a._agora(d)
             r, f = self._origem(o, lid, instalacao, agora)
             p._exigir(r["piso"] == 2, "migracao_nao_autorizada")
-            # O formato B.3 representa todos os planos com fim finito; o
-            # definitivo representa vitalício com fim nulo. Não ampliar direito.
+            # B.3 usa fim finito inclusive para vitalício; C.2 exige fim nulo.
             p._exigir(f["plano"] != "vitalicio", "vitalicio_requer_reconciliacao")
             mapa = self._mapa(lid, instalacao, r, f, empresa, licenca, dispositivo, publica)
+            decisao = o["decisoes"][r["decisao"]]
+            fixado = decisao.get("destino_v2")
+            anterior = d["decisoes"].get(chave)
+            p._exigir((fixado is None or fixado == mapa) and
+                      (anterior is None or anterior == mapa), "migracao_conflitante")
+            if anterior is None:
+                p._exigir(not decisao.get("destino_confirmado", False), "destino_perdido")
+                # Primeira materialização ou recuperação de destino perdido:
+                # não restaurar direitos com observação administrativa antiga.
+                p._exigir(p._inteiro(r["observado"]) and
+                          0 <= agora-r["observado"] < 86400, "origem_desatualizada")
+                p._exigir(licenca not in d["licencas"], "destino_ja_existente")
+            else:
+                self._vinculo(anterior, d, f)
+            decisao["destino_v2"] = mapa
+            o["agora"] = agora
+        # Fase 2: reabre origem e confere a decisão ainda vigente.
+        # O cadastro e mapa no destino são atômicos; nenhuma emissão aqui.
+        with self.origem._registro.transacao() as o, a.registro.transacao(gravar=True) as d:
+            a._raiz_atual(d)
+            agora = a._agora(d)
+            r, f = self._origem(o, lid, instalacao, agora)
+            p._exigir(r["piso"] == 2 and o["decisoes"][r["decisao"]].get("destino_v2") == mapa
+                      and mapa == self._mapa(lid, instalacao, r, f, empresa, licenca, dispositivo, publica),
+                      "migracao_conflitante")
             anterior = d["decisoes"].get(chave)
             if anterior is not None:
                 p._exigir(anterior == mapa, "migracao_conflitante")
-                return self._vinculo(anterior, d, f)
-            # Uma recuperação tardia de resposta perdida exige revisão humana
-            # se a observação administrativa de origem não estiver mais fresca.
-            p._exigir(p._inteiro(r["observado"]) and
-                      0 <= agora-r["observado"] < 86400, "origem_desatualizada")
-            p._exigir(len(d["decisoes"]) < _LIMITE, "limite_migracoes")
-            a._cadastrar_licenca(d, empresa=empresa, licenca=licenca, plano=f["plano"],
-                                 limite=1, inicio=f["inicio"], fim=f["fim"])
-            a._cadastrar_dispositivo(d, agora, licenca, dispositivo, publica)
-            d["decisoes"][chave] = mapa
-            return self._vinculo(mapa, d, f)
+                vinculo = self._vinculo(anterior, d, f)
+            else:
+                p._exigir(not o["decisoes"][r["decisao"]].get("destino_confirmado", False),
+                          "destino_perdido")
+                p._exigir(0 <= agora-r["observado"] < 86400, "origem_desatualizada")
+                p._exigir(len(d["decisoes"]) < _LIMITE, "limite_migracoes")
+                a._cadastrar_licenca(d, empresa=empresa, licenca=licenca, plano=f["plano"],
+                                     limite=1, inicio=f["inicio"], fim=f["fim"])
+                a._cadastrar_dispositivo(d, agora, licenca, dispositivo, publica)
+                d["decisoes"][chave] = mapa
+                vinculo = self._vinculo(mapa, d, f)
+        # Fase 3: confirma que destino existe antes de liberar gate v2.
+        # Se resposta se perder, repetir com mapa intacto é seguro.
+        with self.origem._registro.transacao(gravar=True) as o, a.registro.transacao() as d:
+            a._raiz_atual(d)
+            agora = a._agora(d)
+            r, f = self._origem(o, lid, instalacao, agora)
+            decisao = o["decisoes"][r["decisao"]]
+            p._exigir(r["piso"] == 2 and decisao.get("destino_v2") == mapa
+                      and d["decisoes"].get(chave) == mapa, "migracao_conflitante")
+            self._vinculo(mapa, d, f)
+            decisao["destino_confirmado"] = True
+            o["agora"] = agora
+        return vinculo
 
     def verificar(self, *, lid, instalacao, legado_verificar, v2_verificar):
         """Gate online de laboratório, lê o piso independente a cada chamada.
@@ -133,10 +172,14 @@ class MigracaoLicenciamentoLab:
                 r, f = self._origem(o, lid, instalacao, agora)
                 mapa = d["decisoes"].get(chave)
                 if r["piso"] == 1:
-                    p._exigir(mapa is None, "piso_regressivo")
+                    p._exigir(mapa is None and not o["decisoes"][r["decisao"]].get("destino_v2"),
+                              "piso_regressivo")
                     vinculo = None
                 else:
-                    p._exigir(type(mapa) is dict, "migracao_pendente")
+                    decisao = o["decisoes"][r["decisao"]]
+                    p._exigir(type(mapa) is dict and decisao.get("destino_confirmado") is True,
+                              "migracao_pendente")
+                    p._exigir(decisao.get("destino_v2") == mapa, "migracao_conflitante")
                     esperado = self._mapa(lid, instalacao, r, f, mapa["empresa"],
                                           mapa["licenca"], mapa["dispositivo"],
                                           bytes.fromhex(mapa["publica"]))

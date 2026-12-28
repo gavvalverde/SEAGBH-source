@@ -188,6 +188,27 @@ class MigracaoTest(unittest.TestCase):
             self.verificar()
         self.legado.assert_not_called()
 
+    def test_backup_integral_destino_nao_recria_licenca_confirmada(self):
+        backups = []
+        for i, pasta in enumerate((self.reg.pasta, self.reg.referencia)):
+            caminho = pasta/"autoridade-lab.sqlite3"
+            copia = self.f.raiz/f"destino-{i}.sqlite3"
+            with closing(sqlite3.connect(caminho)) as a, closing(sqlite3.connect(copia)) as b:
+                a.backup(b)
+            backups.append((caminho, copia))
+        self.consumir()
+        self.migrar()
+        for caminho, copia in backups:
+            caminho.write_bytes(copia.read_bytes())
+        with self.assertRaisesRegex(p.Recusa, "migracao_conflitante"):
+            self.migrar(licenca=str(uuid4()))
+        with self.assertRaisesRegex(p.Recusa, "destino_perdido"):
+            self.migrar()
+        with self.assertRaisesRegex(p.Recusa, "migracao_pendente"):
+            self.verificar()
+        self.legado.assert_not_called()
+        self.v2.assert_not_called()
+
     def test_origem_ausente_sem_fallback(self):
         self.consumir()
         self.migrar()
