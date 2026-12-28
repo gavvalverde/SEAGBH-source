@@ -1,0 +1,74 @@
+name: SEG-01B.1 | Reconciliação administrativa offline
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "tools/reconciliacao/**"
+      - "src/core/historico_licencas.py"
+      - "src/core/_pasta_historico.py"
+      - "src/core/_acl_historico_windows.py"
+      - "tests/unit/test_reconciliacao_laboratorio.py"
+      - "tests/unit/test_historico_licencas.py"
+      - ".github/workflows/reconciliacao-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "tools/reconciliacao/**"
+      - "src/core/historico_licencas.py"
+      - "src/core/_pasta_historico.py"
+      - "src/core/_acl_historico_windows.py"
+      - "tests/unit/test_reconciliacao_laboratorio.py"
+      - "tests/unit/test_historico_licencas.py"
+      - ".github/workflows/reconciliacao-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  reconciliacao:
+    name: SEG-01B.1 offline (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/reconciliacao/
+            /src/core/__init__.py
+            /src/core/historico_licencas.py
+            /src/core/_pasta_historico.py
+            /src/core/_acl_historico_windows.py
+            /tests/__init__.py
+            /tests/unit/__init__.py
+            /tests/unit/test_historico_licencas.py
+            /tests/unit/test_reconciliacao_laboratorio.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Validar apenas estruturas inertes com a biblioteca padrão
+        shell: python
+        run: |
+          import os, subprocess, sys
+          from pathlib import Path
+          if sys.version_info[:2] != (3, 12) or sys.version_info.micro < 4:
+              raise SystemExit("CPython 3.12.4+ necessário")
+          print(sys.version, flush=True)
+          for nome in ["historico_chaves.json", "historico_excluidos.json"]:
+              if (Path("tools") / nome).exists():
+                  raise SystemExit("Histórico operacional fora do checkout esparso")
+          env = {k: v for k, v in os.environ.items()
+                 if k.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "SYSTEMDRIVE", "LOCALAPPDATA",
+                                  "TEMP", "TMP", "TMPDIR"}}
+          subprocess.run([sys.executable, "-B", "-S", "-W", "error::ResourceWarning",
+                          "-m", "unittest", "-v", "tests.unit.test_reconciliacao_laboratorio",
+                          "tests.unit.test_historico_licencas"], env=env, check=True)
