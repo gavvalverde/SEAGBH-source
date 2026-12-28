@@ -241,13 +241,15 @@ def _salvar_dados_brutos(dados: dict) -> bool:
 
 
 def salvar_licenca(chave: str) -> bool:
-    """Salva a chave ativada + data da última verificação em disco."""
-    dados = {
+    """Registra a chave, sem fabricar uma verificação online."""
+    anterior = carregar_licenca()
+    if isinstance(anterior, dict) and anterior.get("chave") == chave:
+        return True  # Reativar a mesma chave não renova a janela offline.
+    return _salvar_dados_brutos({
         "chave": chave,
-        "ultima_verificacao": datetime.now().isoformat(),
+        "ultima_verificacao": None,
         "firebase": {},
-    }
-    return _salvar_dados_brutos(dados)
+    })
 
 
 def carregar_licenca() -> dict | None:
@@ -364,10 +366,9 @@ def _consultar_firebase(license_id: str) -> dict:
 
     # ── Nó existe — analisar revogação ─────────────────────────────────
     revoked_at = license_data.get("revoked_at")
-    if revoked_at:
+    if revoked_at is not None:
         try:
-            revoked_time = datetime.fromisoformat(revoked_at)
-            prazo = revoked_time + timedelta(hours=24)
+            prazo = _prazo_revogacao(revoked_at)
             if datetime.now() < prazo:
                 return {
                     "estado": ESTADO_REVOKED_GRACE,
@@ -384,9 +385,9 @@ def _consultar_firebase(license_id: str) -> dict:
                 "alerts_muted_until": license_data.get("alerts_muted_until"),
                 "expiry_override": license_data.get("expiry_override"),
             }
-        except ValueError:
-            # Data inválida → fail-safe: considerar como expirada
-            logger.warning("revoked_at inválido: %s", revoked_at)
+        except (ValueError, TypeError, OverflowError):
+            # Data inválida não concede regularização.
+            logger.warning("Data de revogação inválida")
             return {"estado": ESTADO_REVOKED_EXPIRED}
 
     # ── Nó existe, sem revoked_at → válido ─────────────────────────────
@@ -398,20 +399,46 @@ def _consultar_firebase(license_id: str) -> dict:
     }
 
 
+def _data_local(valor: str) -> datetime:
+    """Perfil legado: datas locais sem offset; não aceita datas sem horário."""
+    if not isinstance(valor, str) or "T" not in valor:
+        raise ValueError("Data local inválida")
+    data = datetime.fromisoformat(valor)
+    if data.tzinfo is not None:
+        raise ValueError("Offset não suportado pelo perfil legado")
+    return data
+
+
+def _prazo_revogacao(valor: str) -> datetime:
+    inicio = _data_local(valor)
+    if inicio > datetime.now():
+        raise ValueError("Revogação no futuro")
+    return inicio + timedelta(hours=24)
+
+
 def _segundos_desde_verificacao(dados: dict | None) -> float:
-    """Retorna os segundos desde a última verificação online (float).
-    Retorna 0.0 se não houver registro ou se a data for inválida.
-    """
-    if not dados:
-        return 0.0
+    """Sem evidência temporal válida, não existe tolerância offline."""
     try:
-        ultima = datetime.fromisoformat(dados["ultima_verificacao"])
-        return (datetime.now() - ultima).total_seconds()
-    except (ValueError, KeyError):
-        return 0.0
+        agora = datetime.now()
+        ultima = _data_local(dados["ultima_verificacao"])
+        piso = _data_local(dados.get("ultima_utilizacao", dados["ultima_verificacao"]))
+        if agora < max(ultima, piso):
+            return float("inf")
+        return (agora - ultima).total_seconds()
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return float("inf")
 
 
-
+def _alerta_revogacao(prazo: datetime) -> dict:
+    prazo_fmt = prazo.strftime("%d/%m/%Y às %H:%M")
+    return {
+        "prazo_iso": prazo.isoformat(),
+        "prazo_fmt": prazo_fmt,
+        "mensagem": (
+            "Licença revogada/suspensa. Você tem 24 horas para regularizar."
+            + f"\nPrazo: {prazo_fmt}."
+        ),
+    }
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -480,7 +507,7 @@ def licenca_ativa() -> tuple[bool, str, dict | None]:
     """
     # ── 1. Carregar licença local ──────────────────────────────────────
     dados = carregar_licenca()
-    if not dados or "chave" not in dados:
+    if not isinstance(dados, dict) or "chave" not in dados:
         return False, "Nenhuma licença encontrada.\nAtive o sistema para continuar.", None
 
     # ── 2. Validar assinatura (HMAC) ───────────────────────────────────
@@ -507,59 +534,66 @@ def licenca_ativa() -> tuple[bool, str, dict | None]:
         remover_licenca()
         return False, "Prazo de regularização expirou.\nAcesso bloqueado.", None
 
-    # ── REVOKED_GRACE → abrir, mas anexar alerta ──────────────────────
-    if estado == ESTADO_REVOKED_GRACE:
-        prazo_dt = None
-        prazo_fmt = ""
-        if fb.get("prazo_iso"):
-            try:
-                prazo_dt = datetime.fromisoformat(fb["prazo_iso"])
-                prazo_fmt = prazo_dt.strftime("%d/%m/%Y às %H:%M")
-            except ValueError:
-                pass
-        payload["_alerta_revogacao"] = {
-            "prazo_iso": fb.get("prazo_iso", ""),
-            "prazo_fmt": prazo_fmt,
-            "mensagem": (
-                "Licença revogada/suspensa. Você tem 24 horas para regularizar."
-                + (f"\nPrazo: {prazo_fmt}." if prazo_fmt else "")
-            ),
-        }
-        # Salvar dados do Firebase e atualizar timestamp de verificação
-        dados["firebase"] = {
-            "revogada": False,
-            "auto_renew": fb.get("auto_renew", False),
-            "alerts_muted_until": fb.get("alerts_muted_until"),
-            "expiry_override": fb.get("expiry_override"),
-            "revoked_at": fb.get("revoked_at"),
-        }
-        dados["ultima_verificacao"] = datetime.now().isoformat()
-        _salvar_dados_brutos(dados)
-
-    # ── OFFLINE → política de tolerância ───────────────────────────────
-    elif estado == ESTADO_OFFLINE:
-        segundos_sem_verificar = _segundos_desde_verificacao(dados)
-        if segundos_sem_verificar >= TOLERANCIA_OFFLINE_SEGUNDOS:
+    # A mesma regra temporal vale online e offline.
+    if estado == ESTADO_OFFLINE:
+        if _segundos_desde_verificacao(dados) >= TOLERANCIA_OFFLINE_SEGUNDOS:
             return (
                 False,
                 "Não foi possível verificar sua licença online.\n"
                 "Conecte-se à internet para continuar.",
                 None,
             )
-        # Dentro da tolerância: manter licença local, NÃO apagar.
-        # NÃO atualizar ultima_verificacao.
-
-    # ── VALID → salvar dados e continuar ───────────────────────────────
-    else:
+        cache = dados.get("firebase")
+        if not isinstance(cache, dict):
+            return False, "Estado local inválido. Conecte-se à internet.", None
+        if cache.get("revogada") is True:
+            return False, "Licença revogada. Acesso bloqueado.", None
+        revoked_at = cache.get("revoked_at")
+        if revoked_at is not None:
+            try:
+                prazo = _prazo_revogacao(revoked_at)
+                if datetime.now() >= prazo:
+                    return False, "Prazo de regularização expirou.\nAcesso bloqueado.", None
+                payload["_alerta_revogacao"] = _alerta_revogacao(prazo)
+            except (ValueError, TypeError, OverflowError):
+                return False, "Estado de revogação inválido. Conecte-se à internet.", None
+        # Não renovar a última consulta; registrar apenas o maior uso observado.
+        dados["ultima_utilizacao"] = datetime.now().isoformat()
+    elif estado in (ESTADO_VALID, ESTADO_REVOKED_GRACE):
+        revoked_at = fb.get("revoked_at") if estado == ESTADO_REVOKED_GRACE else None
+        if estado == ESTADO_REVOKED_GRACE:
+            try:
+                prazo = _prazo_revogacao(revoked_at)
+                if datetime.now() >= prazo:
+                    return False, "Prazo de regularização expirou.\nAcesso bloqueado.", None
+                payload["_alerta_revogacao"] = _alerta_revogacao(prazo)
+            except (ValueError, TypeError, OverflowError):
+                return False, "Estado de revogação inválido. Acesso bloqueado.", None
         dados["firebase"] = {
             "revogada": False,
             "auto_renew": fb.get("auto_renew", False),
             "alerts_muted_until": fb.get("alerts_muted_until"),
             "expiry_override": fb.get("expiry_override"),
-            "revoked_at": None,
+            "revoked_at": revoked_at,
         }
-        dados["ultima_verificacao"] = datetime.now().isoformat()
-        _salvar_dados_brutos(dados)
+        agora = datetime.now()
+        # Uma resposta positiva não autentica o relógio do cliente.
+        # Não reduzir o piso temporal já observado, mesmo online.
+        for campo in ("ultima_verificacao", "ultima_utilizacao"):
+            try:
+                anterior = _data_local(dados.get(campo))
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if agora < anterior:
+                return False, "Relógio local regressivo. Corrija a data e hora.", None
+        agora_iso = agora.isoformat()
+        dados["ultima_verificacao"] = agora_iso
+        dados["ultima_utilizacao"] = agora_iso
+    else:
+        return False, "Estado de licença desconhecido.", None
+
+    if not _salvar_dados_brutos(dados):
+        return False, "Não foi possível salvar o estado da licença.", None
 
     # ── 4. Verificar expiração local (com auto-renovação) ──────────────
     if chave_expirada(payload, dados):
