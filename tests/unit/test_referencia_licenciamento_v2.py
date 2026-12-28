@@ -107,6 +107,15 @@ class ReferenciaTest(unittest.TestCase):
         with self.assertRaisesRegex(p.Recusa, "chave_reutilizada"):
             emissor.responder(pedido, self.prova(pedido))
 
+    def test_pin_nao_pode_ser_chave_de_dispositivo(self):
+        pin = replace(self.pin, publica=self.f.pub)
+        with self.assertRaisesRegex(p.Recusa, "chave_reutilizada"):
+            self.sessao(pin)
+        emissor = EmissorReferenciaLab(self.f.f.a, pin, assinar=lambda *_: b"")
+        pedido = self.s.iniciar()
+        with self.assertRaisesRegex(p.Recusa, "chave_reutilizada"):
+            emissor.responder(pedido, self.prova(pedido))
+
     def test_pin_errado_nao_autentica(self):
         wire = self.resposta()
         outra = self.sessao(replace(self.pin, publica=Ed25519PrivateKey.generate()
@@ -139,7 +148,8 @@ class ReferenciaTest(unittest.TestCase):
         self.s.receber(self.resposta())
         wire = self.resposta()
         with self.assertRaisesRegex(p.Recusa, "tempo_autoritativo_regressivo"):
-            self.s.receber(self.alterar_assinado(wire, agora=self.ctx.agora))
+            self.s.receber(self.alterar_assinado(wire, agora=self.ctx.agora,
+                expira_em=self.ctx.agora+30))
         wire = self.resposta()
         with self.assertRaisesRegex(p.Recusa, "referencia_regressiva_ou_divergente"):
             self.s.receber(self.alterar_assinado(wire,

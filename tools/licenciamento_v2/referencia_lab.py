@@ -124,6 +124,9 @@ class EmissorReferenciaLab:
             p._exigir(pin.inicio <= agora < pin.fim, "pin_fora_da_validade")
             p._exigir(pin.kid not in d["anteriores"] and
                       pin.publica.hex() not in d["anteriores"].values(), "chave_reutilizada")
+            p._exigir(all(dev["publica"] != pin.publica.hex()
+                          for lic in d["licencas"].values()
+                          for dev in lic["dispositivos"].values()), "chave_reutilizada")
             l = a._licenca(d, pedido.licenca)
             dispositivo = a._dispositivo(l, pedido.dispositivo)
             publica = bytes.fromhex(dispositivo["publica"])
@@ -173,6 +176,7 @@ class SessaoReferenciaLab:
         self._vinculo = dict(autoridade=raiz.autoridade, empresa=empresa, licenca=licenca,
                             ativacao=ativacao, dispositivo=dispositivo, posse_sha256=posse_sha256)
         PedidoReferencia(**self._vinculo, nonce="0"*64)
+        p._exigir(p._digest(pin.publica) != posse_sha256, "chave_reutilizada")
         self._lock = Lock()
         self._pendente = self._ancora = self._ultimo = self._tick = None
         self._terminal = False
