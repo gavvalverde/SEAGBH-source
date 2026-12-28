@@ -1,0 +1,83 @@
+name: K70-U1 H2A - Insumos de homologacao
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "tools/homologacao_k70_u1/**"
+      - "tests/unit/test_homologacao_k70_u1.py"
+      - "tests/__init__.py"
+      - "tests/unit/__init__.py"
+      - "src/core/__init__.py"
+      - "src/core/atualizacao.py"
+      - "src/core/_instalador_atualizacao.py"
+      - "src/core/_acl_historico_windows.py"
+      - "src/core/versao.py"
+      - "src/main_qt.py"
+      - "docs/homologacao-k70-u1-h2a.md"
+      - ".github/workflows/homologacao-k70-u1-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "tools/homologacao_k70_u1/**"
+      - "tests/unit/test_homologacao_k70_u1.py"
+      - "tests/__init__.py"
+      - "tests/unit/__init__.py"
+      - "src/core/__init__.py"
+      - "src/core/atualizacao.py"
+      - "src/core/_instalador_atualizacao.py"
+      - "src/core/_acl_historico_windows.py"
+      - "src/core/versao.py"
+      - "src/main_qt.py"
+      - "docs/homologacao-k70-u1-h2a.md"
+      - ".github/workflows/homologacao-k70-u1-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  h2a:
+    name: H2A (Windows, Python 3.12)
+    runs-on: windows-2022
+    timeout-minutes: 5
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONNOUSERSITE: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout sem credenciais persistidas
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: CPython 3.12 x64
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+          check-latest: false
+      - name: Testar insumos H2A sem instalar dependencias ou gerar executaveis
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import platform
+          import struct
+          import subprocess
+          import sys
+          import venv
+
+          print(sys.version, platform.machine(), flush=True)
+          if (sys.platform != "win32" or sys.implementation.name != "cpython"
+                  or sys.version_info[:2] != (3, 12) or struct.calcsize("P") != 8):
+              raise SystemExit("Esperado CPython 3.12 Windows x64")
+          raiz = Path(os.environ["RUNNER_TEMP"]) / "k70-h2a"
+          raiz.mkdir()
+          ambiente = raiz / "venv"
+          venv.EnvBuilder(with_pip=False).create(ambiente)
+          python = ambiente / "Scripts/python.exe"
+          env = dict(os.environ, TMPDIR=str(raiz), TEMP=str(raiz), TMP=str(raiz))
+          subprocess.run([str(python), "-B", "-W", "error::ResourceWarning",
+                          "-m", "unittest", "-v", "tests.unit.test_homologacao_k70_u1"],
+                         check=True, timeout=120, env=env)
