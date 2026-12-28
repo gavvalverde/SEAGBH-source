@@ -295,3 +295,45 @@ def verificar_conjunto(*, raiz: Raiz, contexto: Contexto, confianca: bytes,
     return Evidencia(ctx.empresa, ctx.licenca, ctx.ativacao, ctx.dispositivo,
                      l["plano"], tuple(l["direitos"]), l["limite"], e["revisao"], e["situacao"],
                      min(limite, ke, kl, ka, ku, fim_l, fim_a, fim_u, e["expira_em"], graca))
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenciaNegativa:
+    """Estado autenticado; persistir o bloqueio/prazo independentemente da autorização."""
+    situacao: str
+    revisao: int
+    revogada_em: int
+    regularizar_ate: int | None
+    valida_ate: int
+
+
+def verificar_negativa(*, raiz: Raiz, contexto: Contexto, confianca: bytes,
+                       estado: bytes) -> EvidenciaNegativa:
+    """Verifica negativa/regularização sem licença, ativação ou autorização.
+
+    As referências exatas são obtidas por canal confiável separado. A negativa
+    autenticada precisa ser registrada mesmo se nenhum direito puder ser verificado.
+    A validade do envelope limita a sua aceitação inicial, não a duração
+    do bloqueio terminal já persistido pelo integrador.
+    """
+    _exigir(type(raiz) is Raiz and type(contexto) is Contexto, "contexto_invalido")
+    ctx = contexto
+    chaves, fim_conf = _confianca(confianca, raiz, ctx)
+    e, ke = _documento(estado, "estado", chaves, ctx)
+    _vinculo(e, ctx)
+    _piso(e, estado, ctx.estado)
+    _exigir(type(e["situacao"]) is str and e["situacao"] in
+            ("regularizacao", "revogada", "excluida"), "negativa_ausente")
+    _exigir(_hex(e["licenca_sha256"]) and _hex(e["ativacao_sha256"]),
+            "cadeia_divergente")
+    r, g, fim = e["revogada_em"], e["regularizar_ate"], e["expira_em"]
+    _exigir(_inteiro(r) and r <= e["emitida_em"] <= ctx.agora
+            and _inteiro(fim) and ctx.agora < fim
+            and fim - e["emitida_em"] <= MAX_OFFLINE, "negativa_invalida")
+    if e["situacao"] == "regularizacao":
+        _exigir(not ctx.bloqueio_terminal and _inteiro(g)
+                and r <= e["emitida_em"] <= ctx.agora < g
+                and 0 < g-r <= MAX_GRACA and fim <= g, "regularizacao_expirada")
+    else:
+        _exigir(g is None, "negativa_invalida")
+    return EvidenciaNegativa(e["situacao"], e["revisao"], r, g, min(fim_conf, ke, fim))
