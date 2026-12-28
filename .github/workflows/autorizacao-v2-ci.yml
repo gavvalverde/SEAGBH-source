@@ -14,6 +14,19 @@ on:
       - "tests/unit/test_historico_licencas.py"
       - "tests/requirements-autorizacao-v2.txt"
       - ".github/workflows/autorizacao-v2-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "tools/autorizacao_v2/**"
+      - "tools/reconciliacao/**"
+      - "src/core/historico_licencas.py"
+      - "src/core/_pasta_historico.py"
+      - "src/core/_acl_historico_windows.py"
+      - "tests/unit/test_autorizacao_v2.py"
+      - "tests/unit/test_reconciliacao_laboratorio.py"
+      - "tests/unit/test_historico_licencas.py"
+      - "tests/requirements-autorizacao-v2.txt"
+      - ".github/workflows/autorizacao-v2-ci.yml"
 
 permissions:
   contents: read

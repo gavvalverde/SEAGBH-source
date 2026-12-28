@@ -1,0 +1,65 @@
+name: SEG-01A | Distribuição offline
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "SEAGBH.spec"
+      - "src/**"
+      - "tools/distribuicao/**"
+      - "tools/gerador_chaves.py"
+      - "tests/unit/test_distribuicao.py"
+      - "tests/unit/test_firebase_auth.py"
+      - ".github/workflows/distribuicao-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "SEAGBH.spec"
+      - "src/**"
+      - "tools/distribuicao/**"
+      - "tools/gerador_chaves.py"
+      - "tests/unit/test_distribuicao.py"
+      - "tests/unit/test_firebase_auth.py"
+      - ".github/workflows/distribuicao-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  distribuicao:
+    name: SEG-01A offline (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/distribuicao/
+            /tests/unit/test_distribuicao.py
+            /SEAGBH.spec
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Validar apenas estruturas inertes com a biblioteca padrão
+        shell: python
+        run: |
+          import os, subprocess, sys, tempfile
+          if sys.version_info[:2] != (3, 12) or sys.version_info.micro < 4:
+              raise SystemExit("CPython 3.12.4+ necessário")
+          print(sys.version, flush=True)
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as area:
+              env = {k: v for k, v in os.environ.items()
+                     if k.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "SYSTEMDRIVE"}}
+              env.update(TEMP=area, TMP=area, TMPDIR=area, HOME=area, USERPROFILE=area)
+              subprocess.run([sys.executable, "-B", "-S", "-W", "error::ResourceWarning",
+                              "-m", "unittest", "-v", "tests.unit.test_distribuicao"],
+                             env=env, check=True)
