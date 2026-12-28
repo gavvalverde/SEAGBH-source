@@ -146,6 +146,13 @@ class ClienteLicenciamentoLab:
             raise erro
         return resultado
 
+    def invalidar_cache(self):
+        """Bloqueia reutilização offline antes de iniciar tentativa online."""
+        with self.registro.transacao(gravar=True) as d:
+            s = self._carregar(d)
+            self._tempo(d, s)
+            s["pacote"] = None
+
     def verificar_offline(self):
         """Somente quando integração constatar indisponibilidade real.
 

@@ -11,6 +11,7 @@ on:
       - "src/core/_acl_historico_windows.py"
       - "tests/unit/test_autoridade_licenciamento_v2.py"
       - "tests/unit/test_cliente_licenciamento_v2.py"
+      - "tests/unit/test_identidade_licenciamento_v2.py"
       - "tests/unit/test_protocolo_licenca_v2.py"
       - "tests/requirements-autorizacao-v2.txt"
       - ".github/workflows/autoridade-licenciamento-ci.yml"
@@ -24,6 +25,7 @@ on:
       - "src/core/_acl_historico_windows.py"
       - "tests/unit/test_autoridade_licenciamento_v2.py"
       - "tests/unit/test_cliente_licenciamento_v2.py"
+      - "tests/unit/test_identidade_licenciamento_v2.py"
       - "tests/unit/test_protocolo_licenca_v2.py"
       - "tests/requirements-autorizacao-v2.txt"
       - ".github/workflows/autoridade-licenciamento-ci.yml"
@@ -58,6 +60,7 @@ jobs:
             /src/core/_acl_historico_windows.py
             /tests/unit/test_autoridade_licenciamento_v2.py
             /tests/unit/test_cliente_licenciamento_v2.py
+            /tests/unit/test_identidade_licenciamento_v2.py
             /tests/__init__.py
             /tests/unit/__init__.py
             /tests/unit/test_protocolo_licenca_v2.py
@@ -91,4 +94,5 @@ jobs:
               subprocess.run([py, "-B", "-m", "pip", "check"], env=env, check=True)
               subprocess.run([py, "-B", "-W", "error::ResourceWarning", "-m", "unittest", "-v",
                               "tests.unit.test_protocolo_licenca_v2", "tests.unit.test_autoridade_licenciamento_v2",
-                              "tests.unit.test_cliente_licenciamento_v2"], env=env, check=True)
+                              "tests.unit.test_cliente_licenciamento_v2",
+                              "tests.unit.test_identidade_licenciamento_v2"], env=env, check=True)
