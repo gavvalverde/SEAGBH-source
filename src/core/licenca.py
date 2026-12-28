@@ -576,7 +576,17 @@ def licenca_ativa() -> tuple[bool, str, dict | None]:
             "expiry_override": fb.get("expiry_override"),
             "revoked_at": revoked_at,
         }
-        agora_iso = datetime.now().isoformat()
+        agora = datetime.now()
+        # Uma resposta positiva não autentica o relógio do cliente.
+        # Não reduzir o piso temporal já observado, mesmo online.
+        for campo in ("ultima_verificacao", "ultima_utilizacao"):
+            try:
+                anterior = _data_local(dados.get(campo))
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if agora < anterior:
+                return False, "Relógio local regressivo. Corrija a data e hora.", None
+        agora_iso = agora.isoformat()
         dados["ultima_verificacao"] = agora_iso
         dados["ultima_utilizacao"] = agora_iso
     else:

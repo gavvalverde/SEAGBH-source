@@ -125,3 +125,24 @@ def test_revogacao_remota_invalida(contexto, valor):
     _, remoto = contexto
     remoto.return_value = (lic.FB_OK, {"revoked_at": valor})
     assert lic.licenca_ativa()[0] is False
+
+
+@pytest.mark.parametrize("revogada", [False, True])
+def test_consulta_positiva_nao_reduz_piso(contexto, revogada):
+    _, remoto = contexto
+    assert lic.licenca_ativa()[0]
+    offline(remoto)
+    Relogio.instante += timedelta(hours=10)
+    assert lic.licenca_ativa()[0]
+    anterior = lic.carregar_licenca()
+    Relogio.instante -= timedelta(hours=1)
+    remoto.return_value = (lic.FB_OK, {
+        "revoked_at": Relogio.instante.isoformat()
+    } if revogada else {})
+    assert lic.licenca_ativa()[0] is False
+    assert lic.carregar_licenca() == anterior
+    offline(remoto)
+    assert lic.licenca_ativa()[0] is False
+    Relogio.instante += timedelta(hours=1)
+    remoto.return_value = (lic.FB_OK, {})
+    assert lic.licenca_ativa()[0] is True
