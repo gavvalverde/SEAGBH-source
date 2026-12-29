@@ -909,6 +909,102 @@ raise SystemExit(88)
         self.assertEqual(resultado.returncode, 87)
         self.assertTrue(self.diario.is_file())
 
+    def _interromper_fronteira(self, fronteira):
+        # Processo separado, sem finally: simula perda do processo, não de energia.
+        codigo = """
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from src.core import executor_restauracao_sqlite as e
+raiz, identificador, origem, destino, resgate, fronteira = sys.argv[1:]
+copiar_real, publicar_real, finalizar_real = e._copiar, e._publicar, e._finalizar
+def copiar(origem_copia, alvo, digest, controle):
+    copiar_real(origem_copia, alvo, digest, controle)
+    if fronteira == 'resgate' and alvo == Path(resgate):
+        os._exit(87)
+    if fronteira == 'substituto' and alvo.name.endswith('.seagbh-substituto-teste'):
+        os._exit(87)
+def publicar(copia, alvo):
+    if fronteira == 'diario_preparo' and alvo.name.endswith('.seagbh-restauracao-teste.json'):
+        os._exit(87)
+    publicar_real(copia, alvo)
+def finalizar(arqs):
+    finalizar_real(arqs)
+    if fronteira == 'finalizado':
+        os._exit(87)
+with patch.object(e, '_copiar', side_effect=copiar), \\
+     patch.object(e, '_publicar', side_effect=publicar), \\
+     patch.object(e, '_finalizar', side_effect=finalizar):
+    e.restaurar_sqlite_teste(ambiente=e.AmbienteRestauracaoTeste(Path(raiz), identificador),
+                             origem=origem, destino=destino, resgate=resgate)
+raise SystemExit(88)
+"""
+        resultado = subprocess.run(
+            [sys.executable, "-B", "-c", codigo, str(self.raiz), self.ambiente.identificador,
+             str(self.origem), str(self.destino), str(self.resgate), fronteira],
+            timeout=20, cwd=Path(__file__).resolve().parents[2], capture_output=True,
+        )
+        self.assertEqual(resultado.returncode, 87, resultado.stderr)
+        self.assertEqual(resultado.stdout, b"")
+        self.assertEqual(sha(self.origem), self.hash_novo)
+        self.assertEqual(sha(self.resgate), self.hash_antigo)
+
+    def _evidencias_interrupcao(self):
+        preparo = self.diario.with_suffix(".preparo")
+        return {p.name: sha(p) if p.is_file() else None
+                for p in (self.origem, self.destino, self.resgate,
+                          self.substituto, self.diario, preparo)}
+
+    def test_crash_apos_resgate_sem_intencao_nao_reutiliza_resgate(self):
+        self._interromper_fronteira("resgate")
+        antes = self._evidencias_interrupcao()
+        self.assertEqual(sha(self.destino), self.hash_antigo)
+        self.assertFalse(self.substituto.exists())
+        self.assertFalse(self.diario.exists())
+        self._estado(self._recuperar(), executor.EstadoRestauracao.RECUSADA, "sem_diario")
+        self._estado(self._restaurar(), executor.EstadoRestauracao.RECUSADA, "resgate_ja_existe")
+        self.assertEqual(self._evidencias_interrupcao(), antes)
+
+    def test_crash_apos_substituto_sem_diario_preserva_artefatos(self):
+        self._interromper_fronteira("substituto")
+        antes = self._evidencias_interrupcao()
+        self.assertEqual(sha(self.destino), self.hash_antigo)
+        self.assertEqual(sha(self.substituto), self.hash_novo)
+        self.assertFalse(self.diario.exists())
+        self.assertFalse(self.diario.with_suffix(".preparo").exists())
+        self._estado(self._recuperar(), executor.EstadoRestauracao.INTERVENCAO_MANUAL,
+                     "preparo_sem_diario")
+        self._estado(self._restaurar(), executor.EstadoRestauracao.INTERVENCAO_MANUAL,
+                     "operacao_anterior_pendente")
+        self.assertEqual(self._evidencias_interrupcao(), antes)
+
+    def test_crash_antes_publicar_diario_preserva_intencao_nao_confirmada(self):
+        self._interromper_fronteira("diario_preparo")
+        antes = self._evidencias_interrupcao()
+        self.assertEqual(sha(self.destino), self.hash_antigo)
+        self.assertEqual(sha(self.substituto), self.hash_novo)
+        self.assertFalse(self.diario.exists())
+        registro = json.loads(self.diario.with_suffix(".preparo").read_bytes())
+        self.assertEqual(registro["antigo"], self.hash_antigo)
+        self.assertEqual(registro["novo"], self.hash_novo)
+        self._estado(self._recuperar(), executor.EstadoRestauracao.INTERVENCAO_MANUAL,
+                     "preparo_sem_diario")
+        self._estado(self._restaurar(), executor.EstadoRestauracao.INTERVENCAO_MANUAL,
+                     "operacao_anterior_pendente")
+        self.assertEqual(self._evidencias_interrupcao(), antes)
+
+    def test_crash_apos_finalizacao_sem_resposta_nao_reexecuta_troca(self):
+        self._interromper_fronteira("finalizado")
+        antes = self._evidencias_interrupcao()
+        self.assertEqual(sha(self.destino), self.hash_novo)
+        self.assertFalse(self.substituto.exists())
+        self.assertFalse(self.diario.exists())
+        self.assertFalse(self.diario.with_suffix(".preparo").exists())
+        # A ausencia do diario nao comprova sucesso ao chamador sem resposta.
+        self._estado(self._recuperar(), executor.EstadoRestauracao.RECUSADA, "sem_diario")
+        self._estado(self._restaurar(), executor.EstadoRestauracao.RECUSADA, "resgate_ja_existe")
+        self.assertEqual(self._evidencias_interrupcao(), antes)
+
     def test_publica_candidato_e_preserva_resgate_independente(self):
         resultado = self._restaurar()
         self._estado(resultado, executor.EstadoRestauracao.SUCESSO)
