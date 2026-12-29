@@ -159,7 +159,9 @@ class MainWindow(QMainWindow):
             configuracao = getattr(self.db, "configuracao_sessao", None)
             if type(configuracao) is _ConfiguracaoSessao:
                 # Captura valores, não a conexão da GUI nem seu cursor.
-                self._abrir_banco = partial(Database, _configuracao=configuracao)
+                opcoes_consulta = {"_consulta_protegida": True} if self._piloto_existente else {}
+                self._abrir_banco = partial(Database, _configuracao=configuracao,
+                                            **opcoes_consulta)
             self._montar_interface()
             QApplication.instance().installEventFilter(self)
             self._timer_atrasos.start(12000)

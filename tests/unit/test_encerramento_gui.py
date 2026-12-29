@@ -841,9 +841,23 @@ class EncerramentoGUI(unittest.TestCase):
         self.avisar.assert_called_once()
         self.assertIn("piloto SQLite protegido", self.avisar.call_args.args[2])
         self.assertEqual(self._sondar_manutencao(), "ocupado")
-        janela.tab_dashboard.atualizar()
-        self._aguardar(lambda: not janela.tab_dashboard.consultando)
-        self.assertEqual(janela.tab_dashboard.card_equip["valor"].text(), "0")
+        janela.db.cadastrar_equipamento("FIXO", "Mesa", "", "")
+        with patch.object(database.Database, "_criar_tabelas",
+                          side_effect=AssertionError("bootstrap no worker")) as ddl, \
+             patch.object(database.Database, "_atualizar_estrutura",
+                          side_effect=AssertionError("migração no worker")) as migrar, \
+             patch.object(sqlite3, "connect", wraps=sqlite3.connect) as conectar:
+            janela.tab_dashboard.atualizar()
+            self._aguardar(lambda: not janela.tab_dashboard.consultando)
+            self.assertEqual(janela.tab_dashboard.card_equip["valor"].text(), "1")
+            janela._checar_atrasos_auto()
+            self._aguardar(lambda: janela._atrasos_thread is None)
+            self.assertEqual(conectar.call_count, 2)
+            for chamada in conectar.call_args_list:
+                self.assertEqual(chamada.args[0], self.banco.as_uri() + "?mode=ro")
+                self.assertTrue(chamada.kwargs["uri"])
+            ddl.assert_not_called()
+            migrar.assert_not_called()
         janela.close()
         self._aguardar(lambda: janela.encerramento_confirmado)
         self.assertEqual(self._sondar_manutencao(), "livre")

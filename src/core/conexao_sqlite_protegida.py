@@ -28,6 +28,17 @@ def _autorizar(acao, _arg1, _arg2, _banco, _origem):
     return sqlite3.SQLITE_DENY if acao == sqlite3.SQLITE_ATTACH else sqlite3.SQLITE_OK
 
 
+def _autorizar_consulta(acao, arg1, _arg2, _banco, _origem):
+    # SQL de aplicação confiável; não é sandbox de SQL arbitrário.
+    # Bloqueia também DDL temporário, PRAGMA, ATTACH e fim/reabertura do snapshot.
+    if acao in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ,
+                sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE):
+        return sqlite3.SQLITE_OK
+    if acao == sqlite3.SQLITE_TRANSACTION and arg1 == "ROLLBACK":
+        return sqlite3.SQLITE_OK  # recuperação do adaptador, não reinicia snapshot
+    return sqlite3.SQLITE_DENY
+
+
 @dataclass(frozen=True, slots=True)
 class ResultadoSQLite:
     linhas: list[tuple]
@@ -52,6 +63,7 @@ class ConexaoSQLiteProtegida:
         self.__ocupada = False
         self.__encerrando = False
         self.__em_contexto = False
+        self.__somente_leitura = False
 
     def _reservar(self, banco: str | Path, prazo: float) -> None:
         self.__verificar_dono()
@@ -59,13 +71,26 @@ class ConexaoSQLiteProtegida:
             raise RuntimeError("conexao_protegida_ja_iniciada")
         self.__concessao = adquirir_uso_operacional(backend="sqlite", banco=banco, prazo=prazo)
 
-    def _abrir(self, banco: str | Path, prazo: float, *, somente_existente=False) -> None:
+    def _abrir(self, banco: str | Path, prazo: float, *, somente_existente=False,
+               somente_leitura=False) -> None:
         self._reservar(banco, prazo)
         # mode=rw impede criação inclusive se o arquivo desaparecer após
         # a reserva. Não converter falha de abertura em modo de criação.
         alvo = self.__concessao.banco
         opcoes = dict(timeout=30.0, cached_statements=0,
                       autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL)
+        self.__somente_leitura = somente_leitura
+        if somente_leitura:
+            self.__conexao = sqlite3.connect(alvo.as_uri() + "?mode=ro", uri=True, **opcoes)
+            with self.__cursor_controlado(self.__conexao) as cursor:
+                cursor.execute("PRAGMA query_only = ON")
+                cursor.execute("PRAGMA query_only")
+                if cursor.fetchone() != (1,):
+                    raise RuntimeError("sqlite_protegido_query_only_indisponivel")
+                # BEGIN DEFERRED: a primeira leitura fixa o snapshot.
+                cursor.execute("BEGIN")
+            self.__conexao.set_authorizer(_autorizar_consulta)
+            return
         if somente_existente:
             self.__conexao = sqlite3.connect(alvo.as_uri() + "?mode=rw", uri=True, **opcoes)
         else:
@@ -132,12 +157,16 @@ class ConexaoSQLiteProtegida:
     def executar_resultado(self, sql: str, parametros=()) -> ResultadoSQLite:
         """Captura o lastrowid da instrução junto às linhas materializadas."""
         with self.__operacao() as conexao, self.__cursor_controlado(conexao) as cursor:
+            if self.__somente_leitura and not conexao.in_transaction:
+                raise RuntimeError("sqlite_snapshot_consulta_encerrado")
             cursor.execute(sql, parametros)
             return ResultadoSQLite(cursor.fetchall(), cursor.lastrowid)
 
     def executar_script_inicializacao(self, script: str) -> None:
         """Executa DDL confiável com o parser nativo, fora de transação ativa."""
         with self.__operacao() as conexao:
+            if self.__somente_leitura:
+                raise RuntimeError("sqlite_consulta_somente_leitura")
             if conexao.in_transaction:
                 raise RuntimeError("sqlite_script_com_transacao_ativa")
             with self.__cursor_controlado(conexao) as cursor:
@@ -145,6 +174,8 @@ class ConexaoSQLiteProtegida:
 
     def commit(self) -> None:
         with self.__operacao() as conexao:
+            if self.__somente_leitura:
+                raise RuntimeError("sqlite_consulta_somente_leitura")
             conexao.commit()
 
     def rollback(self) -> None:
@@ -213,14 +244,18 @@ def _reservar_origem_backup(*, banco: str | Path):
 
 def abrir_conexao_operacional(*, banco: str | Path,
                              prazo: float = 0,
-                             somente_existente: bool = False) -> ConexaoSQLiteProtegida:
-    """Registra o dono antes da concessão; modo existente nunca cria o banco."""
-    if type(somente_existente) is not bool:
+                             somente_existente: bool = False,
+                             somente_leitura: bool = False) -> ConexaoSQLiteProtegida:
+    """Registra o dono antes da concessão; modos existentes nunca criam o banco."""
+    if (type(somente_existente) is not bool or type(somente_leitura) is not bool
+            or (somente_existente and somente_leitura)):
         raise ValueError("modo_abertura_sqlite_invalido")
     sessao = ConexaoSQLiteProtegida(_emissao=_EMISSAO)
     try:
         _registrar(sessao)
-        if somente_existente:
+        if somente_leitura:
+            sessao._abrir(banco, prazo, somente_leitura=True)
+        elif somente_existente:
             sessao._abrir(banco, prazo, somente_existente=True)
         else:
             sessao._abrir(banco, prazo)

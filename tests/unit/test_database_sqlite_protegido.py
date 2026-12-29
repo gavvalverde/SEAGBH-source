@@ -229,6 +229,94 @@ class DatabaseSQLiteProtegidoTests(unittest.TestCase):
             reservar.assert_not_called()
             conectar.assert_not_called()
 
+    def test_consulta_protegida_snapshot_e_sem_bootstrap(self):
+        self.banco = self.banco.with_name("consulta #%.db")
+        principal = self.abrir()
+        principal.cadastrar_equipamento("A", "Mesa", "", "")
+        principal.fechar()
+        principal = database.Database(banco_sqlite_protegido=self.banco,
+                                      sqlite_somente_existente=True)
+        self.addCleanup(principal.fechar)
+        config = principal.configuracao_sessao
+        with patch.object(database.Database, "_criar_tabelas") as ddl, \
+             patch.object(database.Database, "_atualizar_estrutura") as migrar, \
+             patch.object(sqlite3, "connect", wraps=self.conectar) as conectar:
+            consulta = database.Database(_configuracao=config, _consulta_protegida=True)
+            try:
+                self.assertEqual(conectar.call_args.args[0], self.banco.as_uri() + "?mode=ro")
+                self.assertTrue(conectar.call_args.kwargs["uri"])
+                self.assertEqual(len(consulta.todos_equipamentos_completos()), 1)
+                principal.cadastrar_equipamento("B", "Cadeira", "", "")
+                self.assertEqual(len(consulta.todos_equipamentos_completos()), 1)
+                self.assertEqual(self.sondar(), "ocupado")
+            finally:
+                consulta.fechar()
+            consulta = database.Database(_configuracao=config, _consulta_protegida=True)
+            try:
+                self.assertEqual(len(consulta.todos_equipamentos_completos()), 2)
+            finally:
+                consulta.fechar()
+            ddl.assert_not_called()
+            migrar.assert_not_called()
+        principal.fechar()
+        self.assertEqual(self.sondar(), "livre")
+
+    def test_consulta_protegida_recusa_escritas_e_nao_reinicia_snapshot(self):
+        principal = self.abrir()
+        principal.fechar()
+        config = database._ConfiguracaoSessao("sqlite", str(self.banco), True,
+                                               somente_existente=True)
+        for sql in ("DELETE FROM equipamentos", "CREATE TEMP TABLE proibida (id)",
+                    "CREATE TABLE proibida (id)", "PRAGMA query_only = OFF",
+                    "ATTACH DATABASE ':memory:' AS extra", "COMMIT"):
+            with self.subTest(sql=sql):
+                consulta = database.Database(_configuracao=config, _consulta_protegida=True)
+                try:
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        consulta.cursor.execute(sql)
+                    with self.assertRaises(RuntimeError):
+                        consulta.todos_equipamentos_completos()
+                finally:
+                    consulta.fechar()
+        consulta = database.Database(_configuracao=config, _consulta_protegida=True)
+        try:
+            with self.assertRaises(RuntimeError):
+                consulta.conn.commit()
+        finally:
+            consulta.fechar()
+        self.assertEqual(self.sondar(), "livre")
+
+    def test_consulta_protegida_ausente_ou_manutencao_sem_fallback(self):
+        config = database._ConfiguracaoSessao("sqlite", str(self.banco), True,
+                                               somente_existente=True)
+        with patch.object(database.Database, "_criar_tabelas") as ddl:
+            with self.assertRaises(sqlite3.OperationalError):
+                database.Database(_configuracao=config, _consulta_protegida=True)
+            ddl.assert_not_called()
+        self.assertFalse(self.banco.exists())
+        self.assertEqual(self.sondar(), "livre")
+        from src.core.barreira_sqlite import ErroBarreira
+        with adquirir_manutencao(backend="sqlite", banco=self.banco), \
+             patch.object(sqlite3, "connect") as conectar:
+            with self.assertRaises(ErroBarreira):
+                database.Database(_configuracao=config, _consulta_protegida=True)
+            conectar.assert_not_called()
+        self.assertFalse(self.banco.exists())
+
+    def test_consulta_protegida_invalida_antes_de_io(self):
+        with patch.object(sqlite3, "connect") as conectar, \
+             patch.object(database, "_load_env_file") as carregar:
+            for config in (None, database._ConfiguracaoSessao("sqlite", str(self.banco)),
+                           database._ConfiguracaoSessao("sqlite", str(self.banco), True),
+                           database._ConfiguracaoSessao("postgres")):
+                with self.subTest(config=config), self.assertRaises(ValueError):
+                    database.Database(_configuracao=config, _consulta_protegida=True)
+            with self.assertRaises(ValueError):
+                protegido.abrir_conexao_operacional(banco=self.banco, somente_leitura=True,
+                                                     somente_existente=True)
+            conectar.assert_not_called()
+            carregar.assert_not_called()
+
     def sondar(self, acao="manutencao"):
         resultado = subprocess.run(
             [sys.executable, "-B", "-W", "error::ResourceWarning", "-c",
