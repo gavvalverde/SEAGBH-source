@@ -1367,6 +1367,48 @@ class MigracaoOrigemSQLiteTests(unittest.TestCase):
             self._migrar()
         self.conectar_pg.assert_not_called()
 
+    def test_falhas_de_leitura_tardia_ddl_e_sequencia_impedem_commit(self):
+        self._criar()
+        for fase in ("leitura", "ddl", "sequencia"):
+            with self.subTest(fase=fase):
+                self.pg.reset_mock()
+                original = self.migracao._rows_from_sqlite
+                def ler(origem, tabela, colunas):
+                    if fase == "leitura" and tabela == "auditoria":
+                        raise sqlite3.OperationalError("leitura tardia")
+                    return original(origem, tabela, colunas)
+                def executar(sql):
+                    if fase == "ddl" and sql.startswith("CREATE TABLE") and ".auditoria " in sql:
+                        raise RuntimeError("ddl tardio")
+                    if fase == "sequencia" and sql.startswith("ALTER SEQUENCE") and ".auditoria_id_seq " in sql:
+                        raise RuntimeError("sequencia tardia")
+                self.cur.execute.side_effect = executar
+                with patch.object(self.migracao, "_rows_from_sqlite", side_effect=ler):
+                    with self.assertRaises((sqlite3.OperationalError, RuntimeError)):
+                        self._migrar()
+                self.pg.rollback.assert_called_once_with()
+                self.pg.commit.assert_not_called()
+                self.pg.close.assert_called_once_with()
+                self._verificar_livre()
+        # A leitura da origem não se converteu em alteração de dados.
+        with closing(sqlite3.connect(self.banco.as_uri()+"?mode=ro", uri=True)) as conn:
+            with closing(conn.execute("SELECT codigo_barras FROM equipamentos")) as cursor:
+                self.assertEqual(cursor.fetchall(), [("A",)])
+
+    def test_interrupcao_no_commit_e_close_falho_preservam_ambiguidade(self):
+        self._criar()
+        self.pg.commit.side_effect = KeyboardInterrupt("resposta interrompida")
+        self.pg.close.side_effect = OSError("close")
+        with self.assertRaisesRegex(self.migracao.ErroMigracao,
+                                    "commit_destino_indeterminado") as erro:
+            self._migrar()
+        self.assertIn("fechamento_destino_nao_confirmado", erro.exception.__notes__)
+        self.pg.commit.assert_called_once_with()
+        self.pg.rollback.assert_not_called()
+        self.pg.close.assert_called_once_with()
+        self.conectar_pg.assert_called_once()
+        self._verificar_livre()
+
     def test_commit_ambiguo_sem_retry_ou_alegacao_de_rollback(self):
         self._criar()
         self.pg.commit.side_effect = OSError("resposta perdida")
