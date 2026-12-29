@@ -121,7 +121,7 @@ def diagnosticar_esquema(conexao: sqlite3.Connection) -> DiagnosticoEsquema:
         raise ErroDiagnosticoEsquema("consulta_sqlite_falhou") from None
 
 
-def _diagnosticar(ler) -> DiagnosticoEsquema:
+def _diagnosticar(ler, *, versoes_reconhecidas=(0,)) -> DiagnosticoEsquema:
     erros = []
     avisos = []
     migracoes = []
@@ -138,7 +138,7 @@ def _diagnosticar(ler) -> DiagnosticoEsquema:
     # Primeira leitura de main fixa o snapshot; nenhuma identificação é
     # inferida de nomes fornecidos pelo arquivo.
     objetos = ler("SELECT type, name, tbl_name FROM main.sqlite_schema")
-    if ler("PRAGMA main.user_version") != [(0,)]:
+    if ler("PRAGMA main.user_version") not in [[(v,)] for v in versoes_reconhecidas]:
         aviso("user_version_nao_reconhecida")
     if ler("PRAGMA main.application_id") != [(0,)]:
         aviso("application_id_nao_reconhecido")
