@@ -1,0 +1,66 @@
+# SEG-02E.3b · Auditoria de encerramento e critérios de liberação
+
+## 1. Parecer e escopo
+Base examinada: `dc90a99c7a2a3e906d8b025776f279c3fffcc650` (squash do #115). Encerramento proposto: **laboratório SEG-02, condicionado à CI desta alteração e à aprovação humana; NO-GO operacional para licenciamento v2 e distribuição**. Não é certificação, pentest independente ou demonstração de resistência a adversário com controle do host. Nenhuma mudança funcional de produção, nenhum dado operacional, serviço real, chave de produção, build, executável ou inferência externa. A revisão usa leitura estática dos contratos e chamadores, documentação dos incrementos, logs do GitHub Actions e quatro novos testes sintéticos. Os controles negativos que reproduzem limitações não são garantias de proteção. Não se atribui porcentagem de segurança ao número de incrementos ou casos aprovados.
+
+A entrada real `src/main_qt.py:22-23,42-49` ainda importa e chama `core.licenca.licenca_ativa` antes e depois do diálogo. Os módulos de `tools/licenciamento_v2/` são experimentais. `tools/distribuicao/politica.py` mantém `PLANO_BUILD = None` e `LIBERACAO = None`. A decisão desta auditoria não altera esses controles. O SEG-02A corrigiu parte da política temporal HMAC do legado; não retirou o material simétrico do cliente nem substituiu a fronteira de autorização.
+
+## 2. Evidência reproduzível da base
+- [Protocolo B, pós-merge #115](https://github.com/gavvalverde/SEAGBH-source/actions/runs/52425965348): success.
+- [Históricos Git, pós-merge #115](https://github.com/gavvalverde/SEAGBH-source/actions/runs/52425965241): success.
+- [Autoridade/cliente/integração, pós-merge #115](https://github.com/gavvalverde/SEAGBH-source/actions/runs/52425965658): success. [Ubuntu](https://github.com/gavvalverde/SEAGBH-source/actions/runs/52425965658/job/162173412788): 135 casos, 134 OK, 1 skip, 9,026s. [Windows](https://github.com/gavvalverde/SEAGBH-source/actions/runs/52425965658/job/162173413348): 135 casos, 134 OK, 1 skip, 75,871s. Ambos pip check sem dependências quebradas.
+- Esses números são da mesma suíte por plataforma; não somar execuções duplicadas do protocolo como casos distintos. Matriz CPython 3.12 x64, checkout esparso, ambiente temporário, dependências com hashes e fixtures. A instalação de wheels da CI não é teste de rede operacional. A validação nova acrescenta quatro métodos à suíte, total esperado 139 casos por plataforma; o resultado da revisão final deve ser conferido nos logs do HEAD e não presumido.
+- Não houve checkout nem execução local nesta auditoria. A cobertura não inclui aplicação PyQt6 empacotada, Firebase/Supabase, serviço remoto, suspensão física, ataques contra DPAPI real ou testes com dados reais.
+
+## 3. Matriz de rastreabilidade
+| Requisito | Implementação / referência | Evidência sintética | Situação |
+|---|---|---|---|
+| Janela local 72h e revogação conhecida 24h | SEG-02A; [contrato legado](licenciamento-seg-02a.md) | test_politica_temporal.py, CI de licenciamento anterior; não executada nesta auditoria | Parcial no legado; relógio e HMAC não confiáveis |
+| Integridade e vínculo dos cinco envelopes | protocolo.py, _ler, _confianca, _documento, verificar_conjunto | test_protocolo_licenca_v2.py | Verificado em laboratório |
+| Prova de posse e reserva exclusiva | autoridade_lab.py, iniciar/responder | test_autoridade_licenciamento_v2.py | Verificado sob registro e relógio confiáveis |
+| Revogação, graça e rotação comercial | autoridade_lab.py, regularizar/revogar/publicar_estado/rotacionar; verificar_negativa | test_autoridade_licenciamento_v2.py, test_cliente_autenticado_v2.py | Verificado para decisões observadas |
+| Cache e persistência D.1 | cliente_lab.py, sincronizar/verificar_offline | test_cliente_licenciamento_v2.py | Fronteira histórica de laboratório, não gate autorizado |
+| Identidade DPAPI | identidade_lab.py, dpapi.py | test_identidade_licenciamento_v2.py, fixture em memória e teste nativo Windows | Prova de posse, não garantia TPM ou proteção contra processo do mesmo usuário |
+| Migração sem downgrade | migracao_lab.py, migrar/verificar | test_migracao_licenciamento_v2.py | Vínculo confirmado e piso sob registros preservados |
+| Referência assinada, frescor e nonce | referencia_lab.py, EmissorReferenciaLab/SessaoReferenciaLab | test_referencia_licenciamento_v2.py | Verificado sob pin, relógio e fonte monotônica confiáveis |
+| Pisos, negativa e intervalo de tempo | cliente_autenticado_lab.py, _persistir_referencia/_verificar | test_cliente_autenticado_v2.py | Verificado na instância de laboratório; sem âncora após reinício |
+| Propagação origem → destino → cliente | integracao_migrada_lab.py, _preparar/sincronizar | test_integracao_migrada_v2.py | Verificado na consulta integrada; sem entrega assíncrona |
+| Interrupção e recuperação de espelho | armazenamento.py, transacao/reconciliar | test_autoridade_lab.py histórico; testes de migração/cliente/integração atuais | Recuperação condicionada a referência preservada |
+| Rejeição de resposta adulterada/perdida na integração | E.3b, testes adicionais na suíte integrada | test_referencia_adulterada_integrada_nao_reutiliza_autorizacao; test_perda_resposta_integrada_exige_nova_consulta_sem_nova_vaga | A confirmar na CI do HEAD |
+| Rollback coordenado e relógio remoto congelado | E.3b, controles negativos | test_limite_documentado_rollback_coordenado; test_limite_documentado_relogio_autoritativo_congelado | Limitações demonstráveis, **não corrigidas**; resultado a confirmar na CI |
+| Gate obrigatório da aplicação real | src/main_qt.py e core.licenca | leitura estática, entrada ainda legada | Não implementado |
+| Liberação de distribuição | tools/distribuicao/politica.py | leitura estática, plano/liberação ausentes | Bloqueada |
+
+## 4. Auditoria adversarial e riscos residuais
+Severidades abaixo referem-se à hipótese de colocar o modelo atual em produção, não à exposição remota de um serviço de laboratório inexistente. Confirmado estático = propriedade demonstrável na leitura do código; controle negativo = comportamento propositalmente observado em fixture, após confirmação da CI; hipótese = exige ambiente adicional.
+
+| ID / severidade | Achado e causalidade | Estado |
+|---|---|---|
+| R01 crítico | Startup real continua legado (main_qt.py:22-23,42-49). C.2/D.1/E.2a permanecem invocáveis sem gate E.3a. O novo piso não é global na aplicação. | Confirmado estático; bloqueia produção |
+| R02 crítico | Referência e espelho são locais; transacao/reconciliar de armazenamento.py:114-142 detectam divergência, não restauração simultânea coerente. Restaurar origem, destino e cliente ao estado anterior elimina a negativa conhecida; nonce novo não comprova histórico atual. | Confirmado pelo modelo; controle negativo E.3b; checkpoint externo obrigatório |
+| R03 alto | Autoridade _agora (autoridade_lab.py:46-52) aceita igualdade, e _persistir_referencia (cliente_autenticado_lab.py:97) também. Âncora nova mede nova tentativa. Relógio remoto congelado pode renovar a mesma validade nominal com novo intervalo local; assinatura atesta valor, não avanço do tempo. | Confirmado estático; controle negativo E.3b; fonte temporal independente necessária |
+| R04 alto | E.2a usa monotonic_ns; não há prova de taxa, suspensão/hibernação, VM ou recuperação do processo. E.2b descarta pacote e âncora ao reiniciar. | Limitação declarada; disponibilidade após reinício e plataforma física não homologadas |
+| R05 alto | Revogação não recebida offline não pode ser aplicada instantaneamente. Pacote válido por até 72h desde emissão pode sobreviver a revogação desconhecida; prazo de 24h só pode ser imposto localmente quando conhecido. Origem B.3 não preserva instante histórico e E.3a propaga terminal, não inventa graça. | Controle negativo E.3a já aprovado; política comercial precisa decisão explícita |
+| R06 alto | Pin de referência provisionado externamente, sem protocolo de rotação/recuperação/custódia operacional. C.2 tem rotação dos quatro papéis mas não resolve comprometimento da raiz ou do pin. DPAPI de usuário não é chave não exportável em hardware. | Confirmado estático; controles de custódia e recuperação pendentes |
+| R07 alto | Canal integrado é chamada direta com funções confiáveis. C.2 usa relógio injetado do servidor no desafio de posse. Não há autenticação administrativa remota, TLS, rate limiting, autorização multiempresa ou infraestrutura de serviço. | Ausente por escopo; bloqueia produção |
+| R08 alto | Propagação acontece em _preparar sob lock da origem, sem fila confiável ou transação distribuída. Falha do assinador dedicado mantém terminal no destino, mas não notifica cliente. Origem perdida e restauração anterior à propagação ainda são risco. | Testes E.3a; reconciliar/reconsultar, não garantia de entrega |
+| R09 alto | E.2b invalida memória antes de persistir geração. Falha anterior ao commit não pode revogar autorização em outro processo vivo. _verificar checa geração dentro de transação; depois do commit reamostra tempo, não elimina toda corrida com revogação concorrente posterior. Evidência é pontual, não autorização permanente. | Confirmado estático/limitação E.2b; gate de sessão, exclusão de processos e modelo de linearização de produção pendentes |
+| R10 alto | Migração exige mapa e decisão consumida, origem observada e direitos finitos. B.3 vitalício finito e C.2 fim nulo são incompatíveis; migração administrativa rejeita em vez de converter silenciosamente. | Recusa deliberada; reconciliação de direitos e operação administrativa real pendentes |
+| R11 médio | Registros duplos mantêm commits separados, recuperação explícita de espelho atrasado; falha de provisionamento pode deixar área incompleta e não se reprovisiona automaticamente. | Testado por interrupções simuladas; durabilidade física, backup seguro e procedimento de desastre não comprovados |
+| R12 alto | Legado mantém HMAC e datas locais sem offset. A correção SEG-02A não resolve exposição histórica de material simétrico nem eventual vazamento de distribuição anterior. | Confirmado pelo contrato legado; inventário, contenção, rotação e retirada operacional ainda necessários |
+
+Nenhum desses riscos deve ser marcado resolvido pela aprovação de um teste que reproduz a limitação. Não foi feita avaliação jurídica, revisão independente de criptografia ou inspeção de credenciais.
+
+## 5. Critérios de saída e bloqueio de produção
+A saída do laboratório exige: todos os checks pertinentes aprovados no HEAD, os quatro testes adicionais confirmados, registro explícito dos riscos, revisão humana e merge. Não autoriza release. A aprovação da saída implica aceitar limitações somente para o laboratório.
+
+Antes de habilitar licenciamento v2 para usuários, cada item abaixo exige evidência própria e aprovação do responsável, sem presumir implementação por este documento:
+1. **Política e inventário:** definir comportamento offline após reinício, janela máxima de revogação não observada versus graça de 24h, renovação e transferência, direitos vitalícios, inventário de licenças/versões e plano de transição sem downgrade.
+2. **Autoridade operacional:** autenticação de serviço e administração, isolamento multiempresa, transações duráveis/atômicas de reserva, idempotência, trilha de auditoria minimizada, reconciliação de negativas com entrega/monitoramento e recuperação de desastre.
+3. **Chaves e tempo:** custódia separada da raiz, papéis, pin e dispositivo; rotação e comprometimento com revogação verificável; fonte UTC confiável, monitor de avanço/deriva; relógio monotônico testado em Windows real; checkpoint independente do host para impedir restauração coordenada. Definir reação a ausência de referência independente.
+4. **Integração obrigatória:** único gate na inicialização e durante uso, tratamento de sessão/processos e falhas sem fallback, remoção ou isolamento de caminhos antigos, atualização segura e rollback de versão sem downgrade. Testar cliente empacotado em ambiente descartável.
+5. **Homologação real autorizada:** TLS e autenticação, segregação/abuso, concorrência e falhas de rede/processo/energia, backup e restauração, suspensão/hibernação e prazo de expiração, recuperação de chave e desativação; teste independente; fixtures e dados mínimos. Nenhuma operação em serviços privados sem autorização.
+6. **Distribuição:** preservar bloqueios SEG-01A, revisar dependências e build, inventariar/segregar artefatos históricos, validar manifesto e pacote final, autorização explícita de distribuição e plano de recuperação. PLANO_BUILD e LIBERACAO continuam None.
+
+## 6. Próximas decisões
+Encerrar a SEG-02 como trilha experimental, não como produto implantado. Manter riscos R01–R12 como backlog explícito de pré-produção; não autorizar implicitamente os passos acima. A ordem recomendada é decidir política temporal/comercial e modelo de confiança primeiro, projetar autoridade/custódia/checkpoint, integrar gate real somente após essas decisões, homologar e liberar por etapas. A trilha SEG-03 de integridade SQLite da aplicação continua independente e não foi modificada. O responsável deve decidir prioridade entre essa trilha e preparação operacional do licenciamento. Nenhuma alteração de escopo de produção ou build está autorizada por este PR.

@@ -304,5 +304,94 @@ class IntegracaoMigradaTest(unittest.TestCase):
         self.assertIsNone(self.estado_destino()["dispositivos"][self.v.dispositivo]["ativacao"])
 
 
+
+    def test_limite_documentado_relogio_autoritativo_congelado(self):
+        """Controle negativo: monotonicidade não comprova avanço do UTC remoto."""
+        self.ativar()
+        ev = self.i.sincronizar(self.c)
+        # O tempo decorrido local extingue a evidência da tentativa anterior.
+        self.tick += p.MAX_OFFLINE*1_000_000_000
+        with self.assertRaisesRegex(p.Recusa, "ancora_expirada"):
+            self.i.verificar_offline(self.c)
+        # A fixture mantém intencionalmente o relógio remoto congelado.
+        # Nova resposta autêntica ainda tem o mesmo segundo e uma revisão nova.
+        novo = self.i.sincronizar(self.c)
+        self.assertEqual(novo.valida_ate, ev.valida_ate)
+        self.assertEqual(novo.revisao_estado, ev.revisao_estado+1)
+        self.assertEqual(self.i.verificar_offline(self.c), novo)
+
+    def test_limite_documentado_rollback_coordenado(self):
+        """Controle negativo, não garantia de segurança: sem checkpoint externo."""
+        self.ativar()
+        ev = self.i.sincronizar(self.c)
+        backups = []
+        for i, reg in enumerate((self.f.f.registro, self.f.reg, self.reg)):
+            for j, pasta in enumerate((reg.pasta, reg.referencia)):
+                caminho = pasta/"autoridade-lab.sqlite3"
+                copia = self.f.f.raiz/f"controle-coordenado-{i}-{j}.sqlite3"
+                with closing(sqlite3.connect(caminho)) as a, closing(sqlite3.connect(copia)) as b:
+                    a.backup(b)
+                backups.append((caminho, copia))
+        self.revogar_origem()
+        with self.assertRaisesRegex(p.Recusa, "bloqueio_terminal"):
+            self.i.sincronizar(self.c)
+        self.assertTrue(self.estado_destino()["terminal"])
+        self.assertTrue(self.estado_cliente()["terminal"])
+        # Exclusivamente bancos sintéticos descartáveis. A referência local
+        # também foi restaurada; nenhum terceiro independente retém o bloqueio.
+        for caminho, copia in backups:
+            caminho.write_bytes(copia.read_bytes())
+        novo = self.cliente()
+        with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
+            self.i.verificar_offline(novo)
+        self.assertFalse(self.estado_destino()["terminal"])
+        self.assertFalse(self.estado_cliente()["terminal"])
+        recuperada = self.i.sincronizar(novo)
+        self.assertEqual(recuperada.ativacao, ev.ativacao)
+        self.assertEqual(recuperada.revisao_estado, ev.revisao_estado+1)
+
+    def test_perda_resposta_integrada_exige_nova_consulta_sem_nova_vaga(self):
+        self.ativar()
+        ev = self.i.sincronizar(self.c)
+        original = self.emissor.responder
+        def perder(pedido, prova):
+            original(pedido, prova)
+            raise OSError("resposta perdida")
+        self.emissor.responder = perder
+        try:
+            with self.assertRaisesRegex(OSError, "resposta perdida"):
+                self.i.sincronizar(self.c)
+        finally:
+            self.emissor.responder = original
+        with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
+            self.i.verificar_offline(self.c)
+        novo = self.i.sincronizar(self.c)
+        self.assertEqual(novo.ativacao, ev.ativacao)
+        self.assertEqual(novo.revisao_estado, ev.revisao_estado+2)
+        self.assertEqual(len(self.estado_destino()["dispositivos"]), 1)
+
+    def test_referencia_adulterada_integrada_nao_reutiliza_autorizacao(self):
+        self.ativar()
+        ev = self.i.sincronizar(self.c)
+        original = self.emissor.responder
+        def adulterar(pedido, prova):
+            prefixo, corpo, sig = original(pedido, prova).split(b".")
+            bruto = bytearray(p._decodificar(sig))
+            bruto[0] ^= 1
+            return b".".join((prefixo, corpo, p._b64(bytes(bruto))))
+        self.emissor.responder = adulterar
+        try:
+            with self.assertRaisesRegex(p.Recusa, "assinatura_invalida"):
+                self.i.sincronizar(self.c)
+        finally:
+            self.emissor.responder = original
+        with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
+            self.i.verificar_offline(self.c)
+        self.assertEqual(self.estado_cliente()["estado"]["revisao"], ev.revisao_estado)
+        novo = self.i.sincronizar(self.c)
+        self.assertEqual(novo.revisao_estado, ev.revisao_estado+2)
+        self.assertEqual(novo.ativacao, ev.ativacao)
+
+
 if __name__ == "__main__":
     unittest.main()
