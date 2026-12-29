@@ -41,12 +41,14 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from .barreira_sqlite import ErroBarreira
+from .esquema_sqlite import (DiagnosticoEsquema, EstadoEsquema,
+                            ErroDiagnosticoEsquema, diagnosticar_esquema)
 from .conexao_sqlite_protegida import FechamentoPendente, _reservar_origem_backup
 
 
 __all__ = [
     "ErroBackup", "FechamentoOrigemPendente", "ValidacaoBackup", "ResultadoBackup", "ResultadoRetencao",
-    "criar_backup", "validar_backup", "aplicar_retencao",
+    "criar_backup", "validar_backup", "aplicar_retencao", "DiagnosticoSemanticoBackup",
 ]
 
 _NOME = re.compile(r"seagbh-sqlite-v1-(\d{8}T\d{12}Z)-([0-9a-f]{32})\.db\Z")
@@ -83,6 +85,15 @@ class FechamentoOrigemPendente(ErroBackup):
 
 
 @dataclass(frozen=True)
+class DiagnosticoSemanticoBackup:
+    """Achados consultivos; ausência de achados não prova compatibilidade."""
+    esquema: DiagnosticoEsquema
+    negocio_avaliado: bool
+    achados_negocio: tuple[str, ...]
+    compatibilidade_comprovada: bool = False
+
+
+@dataclass(frozen=True)
 class ValidacaoBackup:
     tamanho: int
     sha256: str
@@ -90,6 +101,7 @@ class ValidacaoBackup:
     integridade_referencial: bool = True
     esquema_reconhecido: bool = True
     independente: bool = True
+    diagnostico_semantico: DiagnosticoSemanticoBackup | None = None
 
 
 @dataclass(frozen=True)
@@ -175,7 +187,68 @@ def _abrir_leitura(caminho: Path) -> sqlite3.Connection:
                            timeout=0.1, isolation_level=None)
 
 
-def _validar(caminho: Path, controle: _Controle) -> ValidacaoBackup:
+# Subconjunto das invariantes de _EstadoEquipamento.validar_integridade.
+# Comparações binárias explícitas evitam aceitar grafias alternativas por NOCASE.
+_PARES = """
+WITH pares AS (
+    SELECT equipamento_id, evento_id,
+           SUM(CASE WHEN tipo COLLATE BINARY = 'saida' THEN 1 ELSE 0 END) AS saidas,
+           SUM(CASE WHEN tipo COLLATE BINARY = 'retorno' THEN 1 ELSE 0 END) AS retornos,
+           SUM(CASE WHEN tipo COLLATE BINARY IN ('saida','retorno') THEN 0 ELSE 1 END) AS invalidos,
+           MIN(CASE WHEN tipo COLLATE BINARY = 'saida' THEN id END) AS primeira_saida,
+           MIN(CASE WHEN tipo COLLATE BINARY = 'retorno' THEN id END) AS primeiro_retorno
+    FROM main.movimentacoes
+    GROUP BY equipamento_id, evento_id
+)
+"""
+
+_INVARIANTES = (
+    ("pares_movimentacao_invalidos", _PARES + """
+        SELECT EXISTS(
+            SELECT 1 FROM pares p LEFT JOIN main.eventos e ON e.id=p.evento_id
+            WHERE p.saidas != 1 OR p.retornos NOT IN (0,1) OR p.invalidos != 0
+               OR p.primeiro_retorno < p.primeira_saida
+               OR e.status IS NULL
+               OR e.status COLLATE BINARY NOT IN ('Agendado','Concluído')
+               OR (p.retornos = 0 AND e.status COLLATE BINARY != 'Agendado')
+        )
+    """),
+    ("ocupacao_simultanea", _PARES + """
+        , ocupacoes AS (
+            SELECT equipamento_id, COUNT(*) AS total FROM pares
+            WHERE saidas = 1 AND retornos = 0 GROUP BY equipamento_id
+            UNION ALL
+            SELECT equipamento_id, COUNT(*) AS total FROM main.manutencao
+            WHERE status COLLATE BINARY = 'Em manutenção' GROUP BY equipamento_id
+        )
+        SELECT EXISTS(
+            SELECT 1 FROM ocupacoes GROUP BY equipamento_id HAVING SUM(total) > 1
+        )
+    """),
+)
+
+
+def _diagnosticar_semantica(conn: sqlite3.Connection, controle: _Controle) -> DiagnosticoSemanticoBackup:
+    """Consulta o mesmo snapshot da validação básica, sem DDL ou reparo."""
+    controle.verificar("validacao")
+    esquema = diagnosticar_esquema(conn)
+    controle.verificar("validacao")
+    # Não interpretar regras de negócio sobre estrutura desconhecida/incompatível.
+    avaliavel = esquema.estado in (EstadoEsquema.ESTRUTURA_RECONHECIDA,
+                                  EstadoEsquema.LEGADO_MIGRAVEL)
+    achados = []
+    if avaliavel:
+        for codigo, sql in _INVARIANTES:
+            controle.verificar("validacao")
+            with closing(conn.execute(sql)) as cursor:
+                if cursor.fetchone() == (1,):
+                    achados.append(codigo)
+    controle.verificar("validacao")
+    return DiagnosticoSemanticoBackup(esquema, avaliavel, tuple(achados))
+
+
+def _validar(caminho: Path, controle: _Controle, *,
+             diagnosticar_semantica: bool = False) -> ValidacaoBackup:
     controle.verificar("validacao")
     antes = _assinatura(caminho)
     # DELETE journal no cabeçalho e ausência de sidecars: arquivo autossuficiente.
@@ -187,6 +260,7 @@ def _validar(caminho: Path, controle: _Controle) -> ValidacaoBackup:
             or cabecalho[18:20] != b"\x01\x01"):
         raise ErroBackup("validacao", "arquivo_nao_independente")
     interrompido: list[ErroBackup] = []
+    semantica = None
 
     def verificar_consulta() -> int:
         try:
@@ -201,6 +275,9 @@ def _validar(caminho: Path, controle: _Controle) -> ValidacaoBackup:
             conn.set_progress_handler(verificar_consulta, 1000)
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA trusted_schema=OFF")
+            if diagnosticar_semantica:
+                with closing(conn.execute("BEGIN")):
+                    pass
             with closing(conn.execute("PRAGMA integrity_check")) as cursor:
                 if cursor.fetchall() != [("ok",)]:
                     raise ErroBackup("validacao", "integridade_fisica")
@@ -217,6 +294,12 @@ def _validar(caminho: Path, controle: _Controle) -> ValidacaoBackup:
                 if (not colunas <= {linha[1] for linha in campos}
                         or not any(linha[1] == "id" and linha[5] == 1 for linha in campos)):
                     raise ErroBackup("validacao", "esquema_nao_reconhecido")
+            if diagnosticar_semantica:
+                semantica = _diagnosticar_semantica(conn, controle)
+    except ErroDiagnosticoEsquema:
+        if interrompido:
+            raise interrompido[0] from None
+        raise ErroBackup("validacao", "diagnostico_semantico_falhou") from None
     except sqlite3.Error as exc:
         if interrompido:
             raise interrompido[0] from None
@@ -230,18 +313,26 @@ def _validar(caminho: Path, controle: _Controle) -> ValidacaoBackup:
             Path(str(caminho) + sufixo).exists() for sufixo in ("-wal", "-shm", "-journal"))):
         raise ErroBackup("validacao", "arquivo_alterado")
     controle.verificar("validacao")
-    return ValidacaoBackup(tamanho=antes[2], sha256=hash_arquivo.hexdigest())
+    return ValidacaoBackup(tamanho=antes[2], sha256=hash_arquivo.hexdigest(),
+                           diagnostico_semantico=semantica)
 
 
 def validar_backup(*, backend: str, caminho: str | Path, prazo: float = 30,
-                   cancelar: Callable[[], bool] | None = None) -> ValidacaoBackup:
+                   cancelar: Callable[[], bool] | None = None,
+                   diagnosticar_semantica: bool = False) -> ValidacaoBackup:
     """Valida artefato fechado/estável. Não valida banco operacional em uso.
 
     A assinatura mínima reconhece tabelas/colunas/chaves primárias, sem afirmar
     compatibilidade de todas as regras de negócio ou realizar migração.
+    Opt-in semântico descreve estrutura e invariantes selecionadas no mesmo
+    snapshot; não autoriza restauração e não altera publicação ou retenção.
     """
     controle = _controle(backend, prazo, cancelar)
+    if type(diagnosticar_semantica) is not bool:
+        raise ErroBackup("argumentos", "modo_semantico_invalido")
     try:
+        if diagnosticar_semantica:
+            return _validar(_caminho(caminho), controle, diagnosticar_semantica=True)
         return _validar(_caminho(caminho), controle)
     except ErroBackup:
         raise
