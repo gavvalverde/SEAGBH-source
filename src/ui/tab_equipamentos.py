@@ -188,18 +188,35 @@ class TabEquipamentos(QWidget):
             QMessageBox.critical(self, "Erro", "Código e nome são obrigatórios!")
             return
 
+        sqlite = self.db.backend == "sqlite"
         try:
-            self.db.cadastrar_equipamento(codigo, nome, desc, local)
-            self.db.registrar_auditoria("equipamentos", 0, "CADASTRO",
-                                        f"{codigo} | {nome}")
-            QMessageBox.information(self, "Sucesso", "Equipamento cadastrado com sucesso!")
-            self.listar_todos()
-            self._limpar_campos()
+            if sqlite:
+                self.db.cadastrar_equipamento(codigo, nome, desc, local, auditar=True)
+            else:
+                self.db.cadastrar_equipamento(codigo, nome, desc, local)
         except Exception as e:
-            if "UNIQUE" in str(e).upper():
+            if sqlite and "UNIQUE CONSTRAINT FAILED: EQUIPAMENTOS.CODIGO_BARRAS" in str(e).upper():
                 QMessageBox.critical(self, "Erro", "Código já cadastrado!")
             else:
-                QMessageBox.critical(self, "Erro", f"Falha: {e}")
+                QMessageBox.critical(self, "Erro", "Não foi possível confirmar o cadastro. Consulte o código antes de repetir.")
+            return
+
+        avisos = []
+        if not sqlite:
+            try:
+                self.db.registrar_auditoria("equipamentos", 0, "CADASTRO",
+                                            f"{codigo} | {nome}")
+            except Exception:
+                avisos.append("Não foi possível confirmar o registro na auditoria.")
+        self._limpar_campos()
+        try:
+            self.listar_todos()
+        except Exception:
+            avisos.append("Não foi possível atualizar a lista.")
+        if avisos:
+            QMessageBox.warning(self, "Equipamento cadastrado", " ".join(avisos))
+        else:
+            QMessageBox.information(self, "Sucesso", "Equipamento cadastrado com sucesso!")
 
     # ── Consultar ─────────────────────────────────────────────────────────
 
@@ -262,20 +279,25 @@ class TabEquipamentos(QWidget):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
+        sqlite = self.db.backend == "sqlite"
         try:
-            self.db.editar_equipamento(equip_id, dlg.nome, dlg.descricao, dlg.localizacao)
+            if sqlite:
+                self.db.editar_equipamento(equip_id, dlg.nome, dlg.descricao, dlg.localizacao, auditar=True)
+            else:
+                self.db.editar_equipamento(equip_id, dlg.nome, dlg.descricao, dlg.localizacao)
         except Exception:
-            QMessageBox.critical(self, "Erro", "Não foi possível confirmar a alteração cadastral.")
+            QMessageBox.critical(self, "Erro", "Não foi possível confirmar a alteração cadastral. Consulte o cadastro antes de repetir.")
             return
 
         avisos = []
-        try:
-            self.db.registrar_auditoria(
-                "equipamentos", equip_id, "EDIÇÃO",
-                f"Nome: {dlg.nome} | Local: {dlg.localizacao}",
-            )
-        except Exception:
-            avisos.append("Não foi possível confirmar o registro na auditoria.")
+        if not sqlite:
+            try:
+                self.db.registrar_auditoria(
+                    "equipamentos", equip_id, "EDIÇÃO",
+                    f"Nome: {dlg.nome} | Local: {dlg.localizacao}",
+                )
+            except Exception:
+                avisos.append("Não foi possível confirmar o registro na auditoria.")
         try:
             self.atualizar_disponibilidade()
         except Exception:
@@ -307,13 +329,31 @@ class TabEquipamentos(QWidget):
             QMessageBox.critical(self, "Acesso Negado", "Código de segurança incorreto!")
             return
 
+        sqlite = self.db.backend == "sqlite"
         try:
-            self.db.remover_equipamento(equip_id)
-            self.db.registrar_auditoria("equipamentos", equip_id, "EXCLUSÃO", "")
-            QMessageBox.information(self, "Sucesso", "Equipamento removido com sucesso!")
+            if sqlite:
+                self.db.remover_equipamento(equip_id, auditar=True)
+            else:
+                self.db.remover_equipamento(equip_id)
+        except Exception:
+            QMessageBox.critical(self, "Erro", "Não foi possível confirmar a exclusão. Consulte o cadastro antes de repetir.")
+            return
+
+        avisos = []
+        if not sqlite:
+            try:
+                self.db.registrar_auditoria("equipamentos", equip_id, "EXCLUSÃO", "")
+            except Exception:
+                avisos.append("Não foi possível confirmar o registro na auditoria.")
+        self.tabela.clearSelection()
+        try:
             self.listar_todos()
-        except Exception as e:
-            QMessageBox.critical(self, "Erro", f"Falha: {e}")
+        except Exception:
+            avisos.append("Não foi possível atualizar a lista.")
+        if avisos:
+            QMessageBox.warning(self, "Equipamento removido", " ".join(avisos))
+        else:
+            QMessageBox.information(self, "Sucesso", "Equipamento removido com sucesso!")
 
 
 # ═══════════════════════════════════════════════════════════════════════════

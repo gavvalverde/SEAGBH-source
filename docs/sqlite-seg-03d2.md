@@ -1,0 +1,9 @@
+# SEG-03D.2 | Adoção da auditoria transacional na interface
+Base: `1767b0fc169392d5f08f550a13643921e5d6e97b`. Política aprovada pelo responsável: cadastro, edição e exclusão de equipamento e criação de evento exigem auditoria atômica na rota SQLite; demais ações preservadas.
+## Implementação
+TabEquipamentos e CriarEventoDialog usam auditar=True quando backend == sqlite, sem registrar_auditoria separado. IDs reais, rollback integral pré-commit, sem alterar DDL ou critérios de negócio. PostgreSQL conserva chamadas separadas (inclusive ID 0 legado de cadastro) e mensagens de sucesso parcial quando auditoria falha. Não aciona nova capacidade PostgreSQL.
+Cadastro e evento limpam formulário após confirmação antes de refresh; exclusão limpa seleção; falhas de refresh são avisos de operação confirmada, não erro de gravação. Falha de escrita genérica não afirma rollback certo (commit ambíguo possível); orienta consulta antes de repetir. Duplicidade SQLite identificada pela constraint de código.
+## Testes
+Módulo Qt existente: sucesso e falha real por trigger de auditoria nas quatro operações, ausência de auditoria separada, ID e estado real, três falhas de refresh de equipamento, evento com refresh falho no pai, regressão simulada PostgreSQL. Bancos temporários, sem servidor. Workflow backup-ui-ci existente já inclui módulo; sem alteração de workflow. CI pós-merge #122: três workflows aprovados; CI desta etapa pendente.
+## Limites
+Auditoria obrigatória nestes quatro handlers, não para acesso direto a Database com opt-in desligado, outros clientes ou PostgreSQL. Sem identidade autenticada de autor, inviolabilidade de histórico, idempotência ou durabilidade física comprovada. Não altera PIN, política de exclusão ou demais ações. Não ativa bootstrap experimental. Nenhuma execução de app operacional, suíte local completa não executada.

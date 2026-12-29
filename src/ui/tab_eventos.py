@@ -200,8 +200,12 @@ class TabEventos(QWidget):
 
         dlg = CriarEventoDialog(self.db, nome, local, resp, inicio, fim, parent=self)
         if dlg.exec():
-            self.atualizar_lista()
             self._limpar_campos()
+            try:
+                self.atualizar_lista()
+            except Exception:
+                QMessageBox.warning(self, "Evento criado",
+                                    "O evento foi criado, mas não foi possível atualizar a lista.")
 
     def _on_retorno(self):
         evento_id = self._linha_selecionada()
