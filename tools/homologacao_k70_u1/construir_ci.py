@@ -36,14 +36,19 @@ def main():
     if sha256(fonte.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != SHA_ACL:
         raise ValueError("fonte ACL divergente")
     acl = runpy.run_path(str(fonte))
-    pai = Path(os.environ["RUNNER_TEMP"])
+    # RUNNER_TEMP pode estar em volume de trabalho com dono não confiável.
+    # Usar o perfil local, como as regressões de ACL; não relaxar a política.
+    pai = Path(os.environ["LOCALAPPDATA"])
     # Reusar o validador de caminhos já revisado, sem executar sua CLI.
     insumos = runpy.run_path(str(PASTA / "preparar.py"))
     insumos["_conferir_diretorio"](pai)
     acl["validar_volume"](pai.anchor)
     sid = acl["operador"]()
     for ancestral in (*reversed(pai.parents), pai):
-        acl["validar_acl"](ancestral, sid, privado=False, diretorio=True)
+        try:
+            acl["validar_acl"](ancestral, sid, privado=False, diretorio=True)
+        except PermissionError as erro:
+            raise PermissionError(f"ancestral do perfil recusado: nível {len(ancestral.parts)}") from erro
     raiz = pai / ("k70-h2b-" + uuid4().hex)
     acl["criar_privado"](raiz, sid)
     acl["validar_acl"](raiz, sid, privado=True, diretorio=True)
