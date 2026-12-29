@@ -4,7 +4,8 @@ O candidato deve ser um artefato fechado/estável em diretórios controlados pel
 chamador, conforme validar_backup(). O destino nunca é aberto por SQLite.
 Metadados e hashes detectam alterações observadas; não bloqueiam outros processos
 nem eliminam TOCTOU. Todo plano exige nova inspeção e exclusividade real antes de
-uma futura execução, que não existe neste módulo. Leituras podem atualizar atime.
+uma futura execução, que não existe neste módulo. Leituras podem atualizar atime. A API catalogada opt-in coordena somente a
+validação com o lock existente de publicação/retenção; não reserva após retornar.
 """
 
 from __future__ import annotations
@@ -22,7 +23,10 @@ import stat
 import time
 from urllib.parse import quote
 
-from .backup_sqlite import ErroBackup, ValidacaoBackup, validar_backup
+from .backup_sqlite import (
+    ErroBackup, ValidacaoBackup, validar_backup,
+    _NOME, _caminho as _caminho_catalogo, _exclusao,
+)
 from .esquema_sqlite import EstadoEsquema
 
 
@@ -30,7 +34,8 @@ __all__ = [
     "ErroRestauracao", "Compatibilidade", "Exclusividade", "Presenca", "EstadoCandidato",
     "AssinaturaArquivo", "CandidatoRestauracao", "ArquivoAuxiliar", "PermissoesObservadas",
     "InspecaoDestino", "FalhaPreValidacao", "PlanoRestauracao",
-    "validar_candidato_restauracao", "inspecionar_destino_restauracao", "planejar_restauracao",
+    "validar_candidato_restauracao", "validar_candidato_catalogado",
+    "inspecionar_destino_restauracao", "planejar_restauracao",
 ]
 
 # Colunas consumidas pelo Database atual; não representam uma versão de esquema.
@@ -349,6 +354,59 @@ def validar_candidato_restauracao(*, backend: str, backup: str | Path,
         raise
     except Exception as exc:
         raise ErroRestauracao("candidato", "inspecao_falhou", exc) from None
+
+
+def validar_candidato_catalogado(*, backend: str, backup: str | Path,
+                                 pasta_backups: str | Path,
+                                 prazo: float = 30) -> CandidatoRestauracao:
+    """Valida um artefato publicado enquanto o catálogo cooperativo está reservado.
+
+    A reserva termina antes de devolver o diagnóstico; o caminho pode deixar
+    de existir imediatamente após a liberação. Não concede posse ao chamador,
+    não abre o destino nem autoriza restauração. A API consultiva original
+    continua sem criação de lock. O diretório deve ser controlado e local.
+    """
+    _backend(backend)
+    controle = _Prazo(prazo)
+    avisos: list[str] = []
+    try:
+        caminho = _caminho(backup)
+        pasta = _caminho_catalogo(_caminho(pasta_backups), diretorio=True)
+        nome = _NOME.fullmatch(caminho.name)
+        if nome is None or caminho.parent.resolve(strict=True) != pasta:
+            raise ErroRestauracao("catalogo", "candidato_fora_do_catalogo")
+        try:
+            datetime.strptime(nome[1], "%Y%m%dT%H%M%S%fZ")
+        except ValueError:
+            raise ErroRestauracao("catalogo", "nome_catalogado_invalido") from None
+
+        controle.restante()
+        # Mesmo namespace e mesmo protocolo de criar_backup/aplicar_retencao.
+        # Não adquirir concessão do banco operacional sob o lock de catálogo.
+        with _exclusao(pasta, avisos):
+            resultado = validar_candidato_restauracao(
+                backend=backend, backup=pasta / caminho.name, prazo=controle.restante())
+            controle.restante()
+        if avisos:
+            raise ErroRestauracao("catalogo", avisos[0])
+        controle.restante()
+        return replace(resultado, avisos=resultado.avisos + (
+            "reserva_catalogo_encerrada_revalidar_antes_de_usar",))
+    except ErroBackup as exc:
+        erro = ErroRestauracao("catalogo", exc.codigo)
+        for aviso in avisos:
+            erro.add_note(aviso)
+        raise erro from None
+    except ErroRestauracao as exc:
+        for aviso in avisos:
+            if aviso != exc.codigo:
+                exc.add_note(aviso)
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        erro = ErroRestauracao("catalogo", "inspecao_catalogo_falhou", exc)
+        for aviso in avisos:
+            erro.add_note(aviso)
+        raise erro from None
 
 
 def _auxiliar(caminho: Path, tipo: str) -> ArquivoAuxiliar:
