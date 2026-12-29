@@ -1,0 +1,13 @@
+# Descontinuação do AI Reviewer próprio | issue #68
+
+Decisão do mantenedor: encerrar definitivamente a iniciativa do revisor próprio após os experimentos anteriores, por não atender às expectativas de qualidade/utilidade. **Encerramento por descontinuação (not planned), não por homologação ou cumprimento integral dos critérios originais.** Base anterior à remoção: [`c9535174d426a6e8780541066debdbd4576a7b4a`](https://github.com/gavvalverde/EQUIPALVO-source/commit/c9535174d426a6e8780541066debdbd4576a7b4a). A [issue #68](https://github.com/gavvalverde/EQUIPALVO-source/issues/68) mantém seu histórico, inclusive os bloqueios de privacidade, os resultados sintéticos e a evidência de envio não intencional anteriormente registrada.
+
+## Escopo
+- Remover a árvore rastreada `.github/ai-review/` (runner, código de transporte, prompts/schemas, fixtures, benchmarks, oráculos e piloto) e os quatro workflows exclusivos: ai-review.yml, ai-review-ci.yml, ai-review-pilot.yml e ai-review-benchmark.yml.
+- Atualizar AGENTS.md para retirar instruções de execução e aprovação do revisor próprio. Manter Codex Review, eventual Copilot, revisão humana, regressões e regras de proteção independentes. O ruleset ativo 27950723 exigia historico-git, não checks do Reviewer; não alterar ruleset.
+- Preservar commits, PRs, discussões e documentação histórica; materiais sobre Kimi, GLM, OpenRouter, K68 e auditorias anteriores não são instruções atuais. Não reescrever histórico ou manipular checkout/local results. Nenhum código da aplicação, Firebase, licenciamento, atualização ou distribuição alterado.
+
+## Limites da remoção
+A ausência de YAML/código na árvore padrão elimina a execução a partir dessa árvore, mas não revoga automaticamente credenciais, encerra runs antigos, remove artefatos/logs ou impede todos os usos por refs históricos/outros repositórios. O workflow de produção estava disabled_manually; os três auxiliares ainda estavam active na consulta antes da remoção. O operador deve confirmar ausência de runs em curso, desativar workflows antigos remanescentes se a interface ainda os listar, remover a variável exclusiva AI_REVIEW_ENABLED e remover/revogar a credencial OpenRouter exclusiva do revisor (se compartilhada, avaliar consumidores antes de revogar). A conexão usada para esta entrega não administra variáveis, secrets ou conta do provedor. Não afirmar exclusão externa de dados, revogação ou eliminação de histórico de faturamento.
+
+Não executar piloto ou chamadas pagas para verificar a remoção. Não reativar o mecanismo. A #70 continua independente, com seus próprios critérios de segurança operacional.

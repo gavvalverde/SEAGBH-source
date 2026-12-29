@@ -3,7 +3,7 @@
 ## Escopo e fonte de verdade
 
 - Este arquivo orienta o trabalho em todo o repositório. Leia também eventuais instruções mais específicas nos subdiretórios.
-- Antes de editar, confirme a raiz com `git rev-parse --show-toplevel`, a branch e `git status`. Preserve alterações locais e arquivos não rastreados, especialmente `.github/ai-review/results/`.
+- Antes de editar, confirme a raiz com `git rev-parse --show-toplevel`, a branch e `git status`. Preserve alterações locais e arquivos não rastreados, inclusive resultados históricos de experimentos.
 - Investigue o checkout atual. Separe código implementado, integração parcial, proposta documental e comportamento remoto não verificado. Não reutilize estados antigos de branches, modelos ou variáveis como fatos atuais.
 - Respeite o escopo autorizado. Não altere serviços externos, credenciais, banco privado ou políticas de segurança como efeito colateral de uma investigação.
 
@@ -23,8 +23,6 @@
 | `src/core/multiativacao_dominio.py` | Tipos e decisões puras sobre empresa, licença, dispositivo e capacidade. Não autentica, persiste, reserva vagas ou concede acesso. |
 | `src/core/atualizacao.py`, `src/core/versao.py` | Consulta de versão no Firebase, download, validação opcional de hash e substituição do executável Windows por script. |
 | `SEAGBH.spec` | Empacotamento PyInstaller; contém caminhos absolutos e inclui banco, backups e relatórios locais. Exige revisão antes de gerar/distribuir um build. |
-| `.github/ai-review/production/` | Transporte, orquestração, schema/escopo, evidência e gate conservador do AI Reviewer. |
-| `.github/ai-review/benchmarks/harness/`, `.github/ai-review/benchmarks/cases/`, `.github/ai-review/ground-truth/` | Prompt compartilhado, fixtures, avaliador e experimentos. Ground truth nunca deve entrar no payload do modelo. |
 
 As propostas de sincronização e multiativação estão em `docs/sincronizacao-local-v1.md` e `docs/arquitetura-multiativacao.md`. Elas não comprovam a existência de backend, autenticação multiempresa, RLS ou sincronização em produção. `MIGRACAO_POSTGRES.md` e `tools/migrar_sqlite_para_postgres.py` tratam do caminho legado de PostgreSQL direto, não de sincronização multiempresa.
 
@@ -70,47 +68,32 @@ As propostas de sincronização e multiativação estão em `docs/sincronizacao-
 ## Dependências, execução e testes
 
 - O alvo declarado nos workflows de regressão é Python 3.12. Confirme o interpretador e as dependências antes de concluir compatibilidade; um resultado em outra versão não valida automaticamente o ambiente CI.
-- Imports da aplicação mostram PyQt6, ReportLab e psycopg opcional, mas não há manifesto geral de dependências rastreado. Não invente versões, instale globalmente ou misture o ambiente do reviewer com o da aplicação.
-- O reviewer possui requisitos fixados em `.github/ai-review/production/requirements.txt` e `.github/ai-review/production/requirements-test.txt`. Use ambiente isolado e instale dependências apenas quando autorizado.
+- Imports da aplicação mostram PyQt6, ReportLab e psycopg opcional, mas não há manifesto geral de dependências rastreado. Não invente versões nem instale globalmente.
 - Execute os comandos abaixo a partir da raiz, conforme o componente alterado e o escopo da tarefa. São testes locais; não inicie a aplicação contra os dados privados.
 
 ```text
 python -B -m unittest -v tests.unit.test_sync_outbox
 python -B -m unittest -v tests.unit.licenciamento.test_multiativacao_dominio
 python -B -m pytest -q -p no:cacheprovider tests/unit/licenciamento
-python -B .github/ai-review/production/test_core.py
-python -B .github/ai-review/production/test_evidence.py
-python -B .github/ai-review/production/test_quality_gate.py
-python -B .github/ai-review/production/test_runner.py
-python -B .github/ai-review/production/test_planning_v2.py
-python -B .github/ai-review/production/test_production_v2.py
-python -B .github/ai-review/benchmarks/harness/test_bench.py
-python -B .github/ai-review/benchmarks/harness/leak_guard.py
 git diff --check
 ```
 
-- A lista completa de regressões do reviewer, incluindo contratos de fixtures, pilotos simulados e métricas, está em `.github/workflows/ai-review-ci.yml`. Outbox e domínio têm CI própria em `.github/workflows/sync-outbox-ci.yml` e `.github/workflows/multiativacao-ci.yml`.
-- `test_bench.py` exercita contratos sintéticos; `run_bench.py` é o orquestrador capaz de fazer chamadas pagas. Não confunda aprovação offline com qualidade real do modelo ou compatibilidade de serviços remotos.
+- Outbox e domínio têm CI própria em `.github/workflows/sync-outbox-ci.yml` e `.github/workflows/multiativacao-ci.yml`.
 - Alterações funcionais exigem testes proporcionais ao risco: entradas inválidas, fronteiras, rollback, isolamento e falhas reais simuladas. Não use `assert True`, não altere expectativas para ocultar defeitos e informe testes não executados/dependências ausentes.
 - Prefira `-B`, compilação em memória e cache de testes desativado para verificações documentais. Sintaxe aprovada não comprova funcionamento.
 
-## AI Reviewer e workflows
+## Revisões e workflows
 
-- O **Reviewer v2** utiliza Kimi K2.6 (`moonshotai/kimi-k2.6`) via `chutes/int4` no OpenRouter (K68-C; integração não autoriza ativação), com `reasoning.enabled=false`, até **4.096 tokens de saída por chamada**, oito chunks de descoberta mais uma refutação e teto conservador de **US$0,20 por revisão**. Antes de gastar, valida-se a viabilidade da refutação do diff completo; resposta com `analysis_status=incomplete`, confiança geral baixa, schema/âncora inválido ou orçamento excedido nunca publica parecer limpo. A refutação usa `candidate_id` imutável e um schema separado: `retain`, `refute` ou `uncertain` para cada candidato, com contraprova breve. Exige classificar o comportamento pós-patch (`current_state`) e fornecer `behavior_path`; `retain` só é coerente com regressão alcançável, enquanto correção pelo patch, limitação documentada ou defeito preexistente não devem ser publicados como regressões. Um veredicto contraditório retém a revisão, sem automaticamente provar ou corrigir a causalidade. Candidatos desconhecidos/omitidos/duplicados ou decisão incerta impedem publicação; somente os achados originais podem ser apresentados.
-- O runner v1 preservado apenas para regressões offline selecionava Kimi K2.6 (`moonshotai/kimi-k2.6`) via Baidu Qianfan/OpenRouter, com `reasoning.enabled=false`, máximo de 8.192 tokens de conclusão, temperatura 0.0, catálogo de linhas do diff limitado e provedor fixado e filtro de preço 0,42/1,75 USD por milhão de tokens de entrada/saída; exige contador explícito de reasoning zero. Isso não comprova ausência de processamento oculto, compatibilidade do endpoint, nem orçamento financeiro cumulativo. Baidu pode reter prompts. O default DeepSeek de `prompt_builder.py` permanece para contratos históricos do benchmark; o JSON Schema e o catálogo foram integrados no PR #59, com dois reviews publicados nos PRs #16/#28; a auditoria do #28 mostrou dois achados semanticamente não confirmados, apesar das citações corretas. O PR #60 contém um prompt compacto específico do Kimi, testado em duas execuções por caso: reconheceu cinco regiões na fixture #16 e não repetiu os falsos positivos conhecidos do PR #28, reduzindo tokens de entrada. A precisão geral e equivalência ao DeepSeek não estão provadas; CI final e merge humano continuam necessários.
-- `.github/workflows/ai-review.yml` usa `pull_request_target` para PRs internos, abertos, não Draft, destinados à `main`, nos eventos declarados e somente na primeira tentativa. Depende de `AI_REVIEW_ENABLED` com valor literal `true`, checagem Bash estrita antes das etapas com credenciais e defesa adicional no runner.
-- O checkout deve permanecer no repositório literal e em `github.workflow_sha`, com credenciais não persistidas e submódulos/LFS desativados. Código, requisitos, prompt e schema executados devem vir da revisão confiável, nunca do head/merge do PR.
-- Preserve a validação Draft 7 de `core.py`, os limites de escopo, a checagem de SHA, o transporte limitado, a deduplicação e os controles de `evidence.py`/`quality_gate.py`. Citação literal e heurísticas de mecanismo não comprovam a existência de um defeito.
-- Os comentários são consultivos: investigue causa, fluxo e impacto antes de aceitar ou corrigir um finding. Erros operacionais e retenção para revisão humana não são review limpa.
-- Não altere workflows, variáveis, modelos, raciocínio, limites de tokens ou publicação sem autorização explícita. O YAML não comprova os valores remotos de variáveis, secrets ou políticas.
-- `.github/workflows/ai-review-benchmark.yml` é um workflow legado, de execução manual potencialmente paga, e não possui todos os controles de orçamento por chamada existentes no piloto protegido de `.github/workflows/ai-review-pilot.yml`. Não dispare esses workflows, `run_bench.py`, pilotos pagos ou chamadas OpenRouter sem autorização específica. Preserve cases, GT, matcher e métricas fora do escopo autorizado.
+- O AI Reviewer próprio (Kimi/OpenRouter e experimentos anteriores) foi descontinuado por decisão do mantenedor na issue #68. Não reintroduza workflows, runner, benchmarks pagos, chamadas externas ou envio de diffs sob esse mecanismo sem uma nova decisão explícita. Consulte [registro de descontinuação](docs/ai-review-descontinuado.md); a documentação anterior é histórica, não um roteiro de ativação.
+- Codex Review e revisão humana continuam independentes; preserve os workflows de regressão e as proteções da main. Não altere workflows, variáveis, segredos, serviços, custos ou políticas de segurança sem autorização específica.
+- Investigue a causa, fluxo, impacto e testes de cada apontamento; ausência de comentários, revisão indisponível, falha de transporte ou revisão pulada não constitui aprovação.
 
 ## Política de abertura e revisão de Pull Requests
 
 - **Padrão obrigatório:** publicar todo PR novo como **aberto para revisão** (`draft=false`, **Ready for review**) já na criação, após os testes pertinentes, inclusive quando o autor for Codex. Não criar PR em Draft por hábito.
-- A abertura deve permitir que **Kimi K2.6 (AI Reviewer)** e **Codex Review** sejam acionados pelos mecanismos existentes do GitHub. Confirmar separadamente o estado e o SHA analisado por cada revisão; um disparo não garante que ambos concluíram.
-- Acompanhar os checks de CI e revisões no **HEAD final**. Distinguir `success`, `skipped`, `failure`, revisão pendente, comentários e `quality_manual_review_required`. Revisão retida ou pulada **não equivale a aprovação**.
-- Investigar achados reproduzíveis, corrigir na mesma branch quando cabível e conferir as verificações novamente. Não repetir inferências pagas manualmente, alterar modelo, tokens, qualidade ou segredos sem autorização explícita.
+- A abertura deve permitir **Codex Review** pelos mecanismos existentes do GitHub. Confirmar conclusão e SHA analisado; um disparo não garante revisão concluída. Copilot, quando disponível, é complementar.
+- Acompanhar os checks de CI e revisões no **HEAD final**. Distinguir `success`, `skipped`, `failure`, revisão pendente e apontamentos não resolvidos. Revisão retida ou pulada **não equivale a aprovação**.
+- Investigar achados reproduzíveis, corrigir na mesma branch quando cabível e conferir as verificações novamente. Não substituir revisões pendentes por aprovações presumidas.
 - **Não fazer merge automaticamente** apenas porque o PR está Ready ou porque os bots não apontaram defeitos. Respeitar a decisão de integração do responsável e as proteções operacionais do projeto.
 - Exceções ao estado Ready exigem pedido explícito do responsável ou um bloqueio real de segurança/publicação; comunicar o motivo sem camuflar a pendência.
 
@@ -122,5 +105,5 @@ git diff --check
 4. Crie uma branch específica a partir da base conferida. Não desenvolva diretamente na `main`.
 5. Implemente mudanças pequenas, crie/atualize testes relevantes e valide o comportamento com o isolamento necessário.
 6. Revise o diff, os arquivos não rastreados, dados sensíveis e escopo antes de preparar o PR. Só faça commit, push, publicação ou operações externas no escopo autorizado pelo usuário.
-7. Investigue comentários do AI Reviewer e registre quais são confirmados, prováveis ou não reproduzidos. Considere que tornar um PR elegível pode acionar uma revisão paga conforme a configuração vigente.
+7. Investigue comentários do Codex e das revisões humanas e registre quais são confirmados, prováveis ou não reproduzidos.
 8. Entregue relatório com evidências, arquivos alterados, comandos/resultados, limitações e pendências. O merge é decisão humana; não inicie outra missão automaticamente.
