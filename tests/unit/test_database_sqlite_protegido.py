@@ -102,6 +102,132 @@ class DatabaseSQLiteProtegidoTests(unittest.TestCase):
         return db.criar_evento("Evento", "Sala", "Equipe", "01/01/2000", "02/01/2000", itens)
 
 
+
+    def _auditoria_atomica(self, fase):
+        for rota in ("padrao", "protegido"):
+            for operacao in ("cadastro", "edicao", "exclusao", "evento"):
+                with self.subTest(rota=rota, operacao=operacao, fase=fase):
+                    self.banco = self.banco.with_name(f"audit-{rota}-{operacao}-{fase}.db")
+                    falha = (KeyboardInterrupt("auditoria sintética") if fase == "interrupcao"
+                             else sqlite3.OperationalError("auditoria sintética"))
+                    class Cursor(sqlite3.Cursor):
+                        def execute(self, sql, params=()):
+                            if self.connection.armada and "INSERT INTO auditoria" in sql:
+                                if fase == "antes":
+                                    raise falha
+                                resultado = super().execute(sql, params)
+                                if fase in ("depois", "interrupcao"):
+                                    raise falha
+                                return resultado
+                            return super().execute(sql, params)
+                    class Conexao(sqlite3.Connection):
+                        armada = False
+                        commits = 0
+                        def cursor(self):
+                            return super().cursor(factory=Cursor)
+                        def commit(self):
+                            if self.armada and fase == "commit":
+                                raise falha
+                            resultado = super().commit()
+                            type(self).commits += 1
+                            return resultado
+                    fabrica = self.injetar_conexao_padrao if rota == "padrao" else self.injetar_conexao
+                    abrir = self.abrir_padrao if rota == "padrao" else self.abrir
+                    with fabrica(Conexao):
+                        db = abrir()
+                    self.assertIsNone(db.cadastrar_equipamento("BASE", "Original", "", "Sala"))
+                    item = db.obter_id_por_codigo("BASE")
+                    # Histórico real a preservar em uma exclusão que falhe.
+                    if operacao == "exclusao":
+                        evento = self.criar_evento(db, [item])
+                        db.registrar_retorno(evento, "BASE")
+                        db.cadastrar_saida_manutencao(item, "Oficina")
+                        manut = self.query_externa("SELECT id FROM manutencao")[0][0]
+                        db.registrar_retorno_manutencao(manut)
+                    def estado():
+                        return tuple(self.query_externa("SELECT * FROM " + tabela + " ORDER BY 1")
+                                     for tabela in ("equipamentos", "eventos", "movimentacoes",
+                                                    "manutencao", "auditoria", "sqlite_sequence"))
+                    antes = estado()
+                    self.assertEqual(antes[4], [])
+                    acoes = {
+                        "cadastro": lambda: db.cadastrar_equipamento("NOVO", "Novo", "", "", auditar=True),
+                        "edicao": lambda: db.editar_equipamento(item, "Editado", "", "Outra", auditar=True),
+                        "exclusao": lambda: db.remover_equipamento(item, auditar=True),
+                        "evento": lambda: db.criar_evento("Novo", "Sala", "Equipe", "01/01/2000",
+                                                         "02/01/2000", [item], auditar=True),
+                    }
+                    commits = Conexao.commits
+                    if fase != "sucesso":
+                        Conexao.armada = True
+                        try:
+                            with self.assertRaises(type(falha)) as capturada:
+                                acoes[operacao]()
+                            self.assertIs(capturada.exception, falha)
+                        finally:
+                            Conexao.armada = False
+                        self.assertEqual(estado(), antes)
+                        self.assertEqual(Conexao.commits, commits)
+                    resultado = acoes[operacao]()
+                    self.assertEqual(Conexao.commits, commits + 1)
+                    tabela = "eventos" if operacao == "evento" else "equipamentos"
+                    alvo = resultado if operacao in ("cadastro", "evento") else item
+                    self.assertGreater(alvo, 0)
+                    acao, detalhes = {
+                        "cadastro": ("CADASTRO", "NOVO | Novo"),
+                        "edicao": ("EDIÇÃO", "Nome: Editado | Local: Outra"),
+                        "exclusao": ("EXCLUSÃO", ""),
+                        "evento": ("CRIAÇÃO", "Novo | 1 equips"),
+                    }[operacao]
+                    self.assertEqual(self.query_externa("SELECT tabela,item_id,acao,detalhes FROM auditoria"),
+                                     [(tabela, alvo, acao, detalhes)])
+                    if operacao == "cadastro":
+                        self.assertEqual(db.obter_id_por_codigo("NOVO"), alvo)
+                    elif operacao == "edicao":
+                        self.assertEqual(db.obter_nome_equipamento(item), "Editado")
+                    elif operacao == "exclusao":
+                        self.assertIsNone(db.obter_equipamento(item))
+                        self.assertEqual(self.query_externa("SELECT id FROM movimentacoes"), [])
+                        self.assertEqual(self.query_externa("SELECT id FROM manutencao"), [])
+                    else:
+                        self.assertEqual(self.query_externa("SELECT evento_id,equipamento_id,tipo FROM movimentacoes"),
+                                         [(alvo, item, "saida")])
+                    db.fechar()
+                    reaberto = abrir()
+                    self.assertEqual(self.query_externa("SELECT COUNT(*) FROM auditoria"), [(1,)])
+                    reaberto.fechar()
+
+    def test_auditoria_atomica_sucesso_id_real_commit_unico(self):
+        self._auditoria_atomica("sucesso")
+
+    def test_auditoria_atomica_falha_antes_insert(self):
+        self._auditoria_atomica("antes")
+
+    def test_auditoria_atomica_falha_depois_insert(self):
+        self._auditoria_atomica("depois")
+
+    def test_auditoria_atomica_interrupcao(self):
+        self._auditoria_atomica("interrupcao")
+
+    def test_auditoria_atomica_falha_commit(self):
+        self._auditoria_atomica("commit")
+
+    def test_auditoria_atomica_recusa_alvo_inexistente_e_duplicado(self):
+        for rota in ("padrao", "protegido"):
+            with self.subTest(rota=rota):
+                self.banco = self.banco.with_name(f"audit-recusa-{rota}.db")
+                db = self.abrir_padrao() if rota == "padrao" else self.abrir()
+                item = db.cadastrar_equipamento("BASE", "Original", "", "", auditar=True)
+                with self.assertRaises(database.ErroMovimentacao):
+                    db.editar_equipamento(item + 100, "Inexistente", "", "", auditar=True)
+                with self.assertRaises(database.ErroMovimentacao):
+                    db.remover_equipamento(item + 100, auditar=True)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.cadastrar_equipamento("BASE", "Duplicado", "", "", auditar=True)
+                self.assertEqual(self.query_externa("SELECT item_id,acao FROM auditoria"),
+                                 [(item, "CADASTRO")])
+                db.fechar()
+
     def _exercitar_escritas_simples(self, fase):
         """Cada método e rota usa banco isolado e falha real após execute/antes de commit."""
         for rota in ("padrao", "protegido"):
@@ -732,6 +858,23 @@ class DatabaseSQLiteProtegidoTests(unittest.TestCase):
 
 
 class DatabasePostgresTests(unittest.TestCase):
+    def test_auditoria_atomica_opt_in_recusada_no_postgres_sem_sql(self):
+        db = database.Database.__new__(database.Database)
+        db.backend = "postgres"
+        db.conn = Mock()
+        db.cursor = Mock()
+        for acao in (
+            lambda: db.cadastrar_equipamento("EQ", "Mesa", "", "", auditar=True),
+            lambda: db.editar_equipamento(1, "Mesa", "", "", auditar=True),
+            lambda: db.remover_equipamento(1, auditar=True),
+            lambda: db.criar_evento("Evento", "Sala", "Equipe", "01/01/2000",
+                                   "02/01/2000", [], auditar=True),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "apenas no SQLite"):
+                acao()
+        self.assertEqual(db.conn.mock_calls, [])
+        self.assertEqual(db.cursor.mock_calls, [])
+
     def test_escritas_simples_postgres_preservam_sql_commit_e_recuperacao(self):
         db = database.Database.__new__(database.Database)
         db.backend = "postgres"

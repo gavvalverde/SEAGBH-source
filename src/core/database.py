@@ -619,11 +619,12 @@ class Database:
         self.cursor.execute(sql)
         return self.cursor.fetchall()
 
-    def criar_evento(self, nome, local, resp, inicio, fim, equipamentos_ids, notas=""):
+    def criar_evento(self, nome, local, resp, inicio, fim, equipamentos_ids, notas="", *, auditar=False):
         """
         Cria evento + movimentações de saída em uma única transação.
-        Retorna o ID do novo evento.
+        Retorna o ID do novo evento. Auditoria SQLite explícita e atômica é opcional.
         """
+        self._exigir_backend_auditoria(auditar)
         validar_periodo_evento(inicio, fim)
         with self._transacao_movimentacao():
             ids = self._equipamentos_para_saida(equipamentos_ids)
@@ -651,6 +652,9 @@ class Database:
                        VALUES (?, ?, ?, 'saida')""",
                     (evento_id, eid, agora),
                 )
+            if auditar:
+                self._inserir_auditoria("eventos", evento_id, "CRIAÇÃO",
+                                         f"{nome} | {len(ids)} equips")
             return evento_id
 
     def obter_evento(self, evento_id) -> dict | None:
@@ -736,14 +740,22 @@ class Database:
             )
         return self.cursor.fetchall()
 
-    def cadastrar_equipamento(self, codigo, nome, descricao, localizacao):
-        self._executar_escrita_simples(
-            """INSERT INTO equipamentos
-               (codigo_barras, nome, descricao, localizacao, data_cadastro)
-               VALUES (?, ?, ?, ?, ?)""",
-            (codigo, nome, descricao, localizacao,
-             datetime.now().strftime("%d/%m/%Y %H:%M")),
-        )
+    def cadastrar_equipamento(self, codigo, nome, descricao, localizacao, *, auditar=False):
+        """Com auditoria explícita, retorna o ID real; sem ela, preserva o retorno legado."""
+        self._exigir_backend_auditoria(auditar)
+        sql = """INSERT INTO equipamentos
+                 (codigo_barras, nome, descricao, localizacao, data_cadastro)
+                 VALUES (?, ?, ?, ?, ?)"""
+        params = (codigo, nome, descricao, localizacao,
+                  datetime.now().strftime("%d/%m/%Y %H:%M"))
+        if auditar:
+            with self._transacao_movimentacao():
+                self.cursor.execute(sql, params)
+                equip_id = self.cursor.lastrowid
+                self._inserir_auditoria("equipamentos", equip_id, "CADASTRO",
+                                         f"{codigo} | {nome}")
+                return equip_id
+        self._executar_escrita_simples(sql, params)
 
     def obter_id_por_codigo(self, codigo: str) -> int | None:
         """Busca o código de barras como texto exato, incluindo zeros à esquerda."""
@@ -860,19 +872,32 @@ class Database:
 
     # ── Equipamentos – extras ────────────────────────────────────────────
 
-    def editar_equipamento(self, equip_id, nome, descricao, localizacao):
-        self._executar_escrita_simples(
-            "UPDATE equipamentos SET nome=?, descricao=?, localizacao=? WHERE id=?",
-            (nome, descricao, localizacao, equip_id),
-        )
+    def editar_equipamento(self, equip_id, nome, descricao, localizacao, *, auditar=False):
+        self._exigir_backend_auditoria(auditar)
+        sql = "UPDATE equipamentos SET nome=?, descricao=?, localizacao=? WHERE id=?"
+        params = (nome, descricao, localizacao, equip_id)
+        if auditar:
+            with self._transacao_movimentacao():
+                # A reserva de escrita protege a leitura e o UPDATE.
+                self.cursor.execute("SELECT id FROM equipamentos WHERE id=?", (equip_id,))
+                if self.cursor.fetchone() is None:
+                    raise ErroMovimentacao("equipamento_inexistente", "Equipamento não encontrado.")
+                self.cursor.execute(sql, params)
+                self._inserir_auditoria("equipamentos", equip_id, "EDIÇÃO",
+                                         f"Nome: {nome} | Local: {localizacao}")
+            return
+        self._executar_escrita_simples(sql, params)
 
-    def remover_equipamento(self, equip_id):
+    def remover_equipamento(self, equip_id, *, auditar=False):
         """Preserva a política legada de exclusão para itens não ambíguos."""
+        self._exigir_backend_auditoria(auditar)
         with self._transacao_movimentacao():
             self._estado_para_escrita(equip_id)
             self.cursor.execute("DELETE FROM movimentacoes WHERE equipamento_id=?", (equip_id,))
             self.cursor.execute("DELETE FROM manutencao WHERE equipamento_id=?", (equip_id,))
             self.cursor.execute("DELETE FROM equipamentos WHERE id=?", (equip_id,))
+            if auditar:
+                self._inserir_auditoria("equipamentos", equip_id, "EXCLUSÃO")
 
     def obter_equipamento(self, equip_id) -> tuple | None:
         self.cursor.execute(
@@ -1156,12 +1181,27 @@ class Database:
         )
         return self.cursor.fetchall()
 
+    @staticmethod
+    def _parametros_auditoria(tabela, item_id, acao, detalhes):
+        return (tabela, item_id, acao.upper(), detalhes,
+                datetime.now().strftime("%d/%m/%Y %H:%M:%S"))
+
+    _SQL_AUDITORIA = """INSERT INTO auditoria (tabela, item_id, acao, detalhes, data)
+                        VALUES (?, ?, ?, ?, ?)"""
+
+    def _exigir_backend_auditoria(self, auditar):
+        if auditar and self.backend != "sqlite":
+            raise RuntimeError("Auditoria transacional explícita disponível apenas no SQLite.")
+
+    def _inserir_auditoria(self, tabela, item_id, acao, detalhes=""):
+        """Uso interno dentro de uma transação já delimitada; nunca faz commit."""
+        self.cursor.execute(self._SQL_AUDITORIA,
+                            self._parametros_auditoria(tabela, item_id, acao, detalhes))
+
     def registrar_auditoria(self, tabela, item_id, acao, detalhes=""):
         self._executar_escrita_simples(
-            """INSERT INTO auditoria (tabela, item_id, acao, detalhes, data)
-               VALUES (?, ?, ?, ?, ?)""",
-            (tabela, item_id, acao.upper(), detalhes,
-             datetime.now().strftime("%d/%m/%Y %H:%M:%S")),
+            self._SQL_AUDITORIA,
+            self._parametros_auditoria(tabela, item_id, acao, detalhes),
         )
 
     # ── Ciclo de vida ─────────────────────────────────────────────────────
