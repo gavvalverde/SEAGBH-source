@@ -1,8 +1,7 @@
-"""
-Migra dados do SQLite local (seaghb.db) para PostgreSQL.
+"""Carga SQLite → PostgreSQL direto, somente para homologação autorizada.
 
-Uso (PowerShell):
-python tools/migrar_sqlite_para_postgres.py --sqlite-path .\\src\\seaghb.db
+Não é sincronizador Supabase nem ferramenta de substituição de dados existentes.
+Exige destino explícito e schema novo; consulte MIGRACAO_POSTGRES.md.
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ import argparse
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Iterable
 
@@ -53,27 +53,49 @@ TABLES = [
 ]
 
 
-def _load_env_file() -> None:
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    env_path = os.path.join(root, ".env")
-    if not os.path.exists(env_path):
-        return
-
-    with open(env_path, "r", encoding="utf-8") as f:
-        for raw in f:
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = value
+_LIMITE_SERIAL = 2_147_483_647
+_NOME = re.compile(r"[a-z_][a-z0-9_]{0,62}", re.ASCII)
+_SCHEMA = re.compile(r"equipalvo_migracao_[a-z0-9_]{1,40}", re.ASCII)
+_HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", re.ASCII)
 
 
-def _ensure_schema(pg_cur) -> None:
-    ddl = """
-    CREATE TABLE IF NOT EXISTS equipamentos (
+class ErroMigracao(RuntimeError):
+    """Código de falha sem credenciais, caminhos, SQL ou dados de registros."""
+
+
+def _validar_destino(args: argparse.Namespace, senha: str) -> str:
+    if getattr(args, "truncate", False) is not False:
+        raise ErroMigracao("truncate_nao_permitido")
+    if getattr(args, "confirmar_homologacao", False) is not True:
+        raise ErroMigracao("homologacao_nao_confirmada")
+    for valor, regra in ((args.pg_db, _NOME), (args.pg_user, _NOME),
+                         (args.pg_host, _HOST), (args.pg_schema, _SCHEMA)):
+        if type(valor) is not str or regra.fullmatch(valor) is None:
+            raise ErroMigracao("identidade_destino_invalida")
+    if type(args.pg_port) is not int or not 1 <= args.pg_port <= 65535:
+        raise ErroMigracao("porta_destino_invalida")
+    if type(senha) is not str or not senha or "\x00" in senha:
+        raise ErroMigracao("credencial_destino_ausente")
+    # Único identificador escolhido pelo operador, validado antes de interpolar.
+    return '"' + args.pg_schema + '"'
+
+
+def _confirmar_identidade(pg_cur, args):
+    pg_cur.execute("SET LOCAL search_path = pg_catalog")
+    pg_cur.execute("SET LOCAL lock_timeout = '5s'")
+    pg_cur.execute("SET LOCAL statement_timeout = '60s'")
+    pg_cur.execute("SELECT current_database(), current_user, session_user, "
+                   "current_setting('transaction_read_only')")
+    if pg_cur.fetchone() != (args.pg_db, args.pg_user, args.pg_user, "off"):
+        raise ErroMigracao("identidade_destino_divergente")
+
+
+def _ensure_schema(pg_cur, schema: str) -> None:
+    # Sem IF NOT EXISTS: uma tentativa anterior ou destino existente impede
+    # qualquer carga. Não há reaproveitamento, DROP, DELETE ou TRUNCATE.
+    pg_cur.execute(f"CREATE SCHEMA {schema}")
+    ddl = f"""
+    CREATE TABLE {schema}.equipamentos (
         id SERIAL PRIMARY KEY,
         codigo_barras TEXT UNIQUE NOT NULL,
         nome TEXT NOT NULL,
@@ -82,7 +104,7 @@ def _ensure_schema(pg_cur) -> None:
         data_cadastro TEXT NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS eventos (
+    CREATE TABLE {schema}.eventos (
         id SERIAL PRIMARY KEY,
         nome_evento TEXT NOT NULL,
         local_evento TEXT NOT NULL DEFAULT 'Não especificado',
@@ -93,23 +115,23 @@ def _ensure_schema(pg_cur) -> None:
         notas TEXT DEFAULT ''
     );
 
-    CREATE TABLE IF NOT EXISTS movimentacoes (
+    CREATE TABLE {schema}.movimentacoes (
         id SERIAL PRIMARY KEY,
-        evento_id INTEGER NOT NULL REFERENCES eventos(id) ON DELETE CASCADE,
-        equipamento_id INTEGER NOT NULL REFERENCES equipamentos(id) ON DELETE CASCADE,
+        evento_id INTEGER NOT NULL REFERENCES {schema}.eventos(id) ON DELETE CASCADE,
+        equipamento_id INTEGER NOT NULL REFERENCES {schema}.equipamentos(id) ON DELETE CASCADE,
         data_movimentacao TEXT NOT NULL,
         tipo TEXT CHECK(tipo IN ('saida', 'retorno'))
     );
 
-    CREATE TABLE IF NOT EXISTS manutencao (
+    CREATE TABLE {schema}.manutencao (
         id SERIAL PRIMARY KEY,
-        equipamento_id INTEGER NOT NULL REFERENCES equipamentos(id),
+        equipamento_id INTEGER NOT NULL REFERENCES {schema}.equipamentos(id),
         data_saida TEXT NOT NULL,
         local_manutencao TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'Em manutenção'
     );
 
-    CREATE TABLE IF NOT EXISTS auditoria (
+    CREATE TABLE {schema}.auditoria (
         id SERIAL PRIMARY KEY,
         tabela TEXT NOT NULL,
         item_id INTEGER NOT NULL,
@@ -130,109 +152,170 @@ def _rows_from_sqlite(origem, table: str, columns: list[str]) -> list[tuple]:
     return origem.executar(f"SELECT {cols} FROM main.{table} ORDER BY id")
 
 
-def _insert_rows(pg_cur, table: str, columns: list[str], rows: Iterable[tuple]) -> int:
+def _insert_rows(pg_cur, schema: str, table: str, columns: list[str], rows: Iterable[tuple]) -> int:
     rows = list(rows)
     if not rows:
         return 0
 
     cols = ", ".join(columns)
     placeholders = ", ".join(["%s"] * len(columns))
-    sql = f"INSERT INTO {table} ({cols}) VALUES ({placeholders})"
+    sql = f"INSERT INTO {schema}.{table} ({cols}) VALUES ({placeholders})"
     pg_cur.executemany(sql, rows)
     return len(rows)
 
 
-def _reset_sequence(pg_cur, table: str) -> None:
-    pg_cur.execute(
-        """
-        SELECT setval(
-            pg_get_serial_sequence(%s, 'id'),
-            COALESCE((SELECT MAX(id) FROM """ + table + """), 1),
-            (SELECT COUNT(*) > 0 FROM """ + table + """)
-        )
-        """,
-        (table,),
-    )
+def _marcas_origem(origem) -> dict[str, int]:
+    # AUTOINCREMENT conserva IDs já usados, mesmo após apagar o último registro.
+    # A tabela interna é lida dentro do mesmo snapshot das cinco tabelas.
+    nomes = {table for table, _ in TABLES}
+    marcadores = {}
+    for nome, valor in origem.executar("SELECT name, seq FROM main.sqlite_sequence"):
+        if nome not in nomes:
+            continue
+        if (nome in marcadores or type(valor) is not int
+                or not 0 <= valor < _LIMITE_SERIAL):
+            raise ErroMigracao("sequencia_origem_invalida")
+        marcadores[nome] = valor
+    return marcadores
+
+
+def _proximo_id(rows: list[tuple], marca: int) -> int:
+    maior = marca
+    for row in rows:
+        if type(row[0]) is not int or not 1 <= row[0] < _LIMITE_SERIAL:
+            raise ErroMigracao("id_fora_do_intervalo_serial")
+        maior = max(maior, row[0])
+    return maior + 1
+
+
+def _reset_sequence(pg_cur, schema: str, table: str, proximo: int) -> None:
+    # SERIAL cria esta sequência no schema novo, com nome determinístico.
+    # Identificadores vêm de TABLES/schema validado e inteiro verificado;
+    # parâmetros de valor de ALTER SEQUENCE não são suportados como DML.
+    if type(proximo) is not int or not 1 <= proximo <= _LIMITE_SERIAL:
+        raise ErroMigracao("sequencia_destino_invalida")
+    pg_cur.execute(f"ALTER SEQUENCE {schema}.{table}_id_seq RESTART WITH {proximo}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    _load_env_file()
-    parser = argparse.ArgumentParser(description="Migra dados SQLite -> PostgreSQL")
-    parser.add_argument("--sqlite-path", required=True,
-                        help="Caminho explícito de um SQLite existente")
-    parser.add_argument("--pg-host", default=os.getenv("SEAGBH_DB_HOST", "127.0.0.1"))
-    parser.add_argument("--pg-port", type=int, default=int(os.getenv("SEAGBH_DB_PORT", "5432")))
-    parser.add_argument("--pg-db", default=os.getenv("SEAGBH_DB_NAME", "seagbh"))
-    parser.add_argument("--pg-user", default=os.getenv("SEAGBH_DB_USER", "postgres"))
-    parser.add_argument("--pg-password", default=os.getenv("SEAGBH_DB_PASSWORD", "postgres"))
-    parser.add_argument(
-        "--truncate",
-        action="store_true",
-        help="Limpa tabelas de destino antes da carga (recomendado para primeira migração)",
-    )
-    return parser.parse_args(argv)
+    parser = argparse.ArgumentParser(description="Carga de homologação SQLite -> PostgreSQL")
+    parser.add_argument("--sqlite-path", required=True)
+    parser.add_argument("--pg-host", required=True)
+    parser.add_argument("--pg-port", type=int, required=True)
+    parser.add_argument("--pg-db", required=True)
+    parser.add_argument("--pg-user", required=True)
+    parser.add_argument("--pg-schema", required=True,
+                        help="Schema novo com prefixo equipalvo_migracao_")
+    parser.add_argument("--confirmar-homologacao", action="store_true", required=True)
+    # Reconhece o argumento histórico exclusivamente para recusá-lo com clareza.
+    parser.add_argument("--truncate", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if args.truncate:
+        parser.error("--truncate não é permitido; utilize um schema novo.")
+    return args
 
 
-def migrar(args: argparse.Namespace, *, conectar_postgres) -> int:
-    """Origem cooperativa somente leitura; contrato do destino ainda legado.
+def migrar(args: argparse.Namespace, *, conectar_postgres, senha_postgres: str) -> int:
+    """Uma carga em schema novo, sem autorização de uso operacional.
 
-    Não confirma compatibilidade operacional, identidade física ou autorização
-    para TRUNCATE. O chamador deve garantir origem e destino autorizados.
+    O operador fornece ambiente de homologação confiável, CA e credencial.
+    A conferência lógica não comprova identidade física ou ausência de triggers
+    de evento no servidor; nenhuma conexão real foi homologada por este código.
     """
+    schema = _validar_destino(args, senha_postgres)
     caminho = Path(args.sqlite_path)
     if not caminho.is_absolute():
-        # Não usar resolve/abspath: a barreira deve poder recusar links e '..'.
         caminho = Path.cwd() / caminho
     with ExitStack() as recursos:
         origem = abrir_conexao_operacional(banco=caminho, somente_leitura=True)
         recursos.callback(origem.fechar)
-        # Fixa o snapshot em main e valida a projeção das cinco tabelas antes
-        # de sequer conectar ao destino. Não substitui o diagnóstico de esquema.
         origem.executar("SELECT name FROM main.sqlite_schema")
         for table, columns in TABLES:
             cols = ", ".join(columns)
             origem.executar(f"SELECT {cols} FROM main.{table} LIMIT 0")
+        marcas = _marcas_origem(origem)
 
-        with conectar_postgres(
+        pg_conn = conectar_postgres(
             host=args.pg_host,
             port=args.pg_port,
             dbname=args.pg_db,
             user=args.pg_user,
-            password=args.pg_password,
+            password=senha_postgres,
             connect_timeout=10,
-        ) as pg_conn:
-            with pg_conn.cursor() as pg_cur:
-                _ensure_schema(pg_cur)
-                if args.truncate:
-                    pg_cur.execute(
-                        "TRUNCATE TABLE movimentacoes, manutencao, auditoria, eventos, equipamentos RESTART IDENTITY CASCADE"
-                    )
-
-                total = 0
-                for table, columns in TABLES:
-                    rows = _rows_from_sqlite(origem, table, columns)
-                    inserted = _insert_rows(pg_cur, table, columns, rows)
-                    _reset_sequence(pg_cur, table)
-                    total += inserted
-                    print(f"{table}: {inserted} registros preparados")
-
-            # Ainda dentro da transação PG: falha de fechamento da origem
-            # impede a confirmação normal do destino. setval legado não é
-            # transacional; a política de destino pertence a F.3b.
-            recursos.close()
+            sslmode="verify-full",
+            gssencmode="disable",
+            options="-c search_path=pg_catalog",
+            target_session_attrs="read-write",
+        )
+        try:
+            try:
+                if pg_conn.autocommit is not False:
+                    raise ErroMigracao("transacao_destino_obrigatoria")
+                with pg_conn.cursor() as pg_cur:
+                    _confirmar_identidade(pg_cur, args)
+                    _ensure_schema(pg_cur, schema)
+                    total = 0
+                    for table, columns in TABLES:
+                        rows = _rows_from_sqlite(origem, table, columns)
+                        proximo = _proximo_id(rows, marcas.get(table, 0))
+                        inserted = _insert_rows(pg_cur, schema, table, columns, rows)
+                        _reset_sequence(pg_cur, schema, table, proximo)
+                        total += inserted
+                        print(f"{table}: {inserted} registros preparados")
+                # Inclui a confirmação de fechamento da origem no gate de commit.
+                recursos.close()
+            except BaseException:
+                try:
+                    pg_conn.rollback()
+                except BaseException:
+                    raise ErroMigracao("rollback_destino_nao_confirmado") from None
+                raise
+            try:
+                pg_conn.commit()
+            except BaseException:
+                # O servidor pode ter confirmado antes da perda da resposta.
+                # Não repetir, apagar o schema nem alegar rollback confirmado.
+                raise ErroMigracao("commit_destino_indeterminado") from None
+        finally:
+            pendente = sys.exc_info()[1]
+            try:
+                pg_conn.close()
+            except BaseException:
+                if pendente is not None:
+                    pendente.add_note("fechamento_destino_nao_confirmado")
+                else:
+                    raise ErroMigracao("commit_confirmado_fechamento_destino_pendente") from None
         return total
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # Não ler .env nem aceitar senha por argumentos/valores padrão. Impedir
+    # redirecionamento libpq por hostaddr ou serviço em ambiente da CLI.
+    if os.getenv("PGHOSTADDR") or os.getenv("PGSERVICE"):
+        print("Migração recusada: configuração libpq implícita.", file=sys.stderr)
+        return 2
+    senha = os.getenv("SEAGBH_DB_PASSWORD", "")
+    try:
+        _validar_destino(args, senha)
+    except ErroMigracao as erro:
+        print(f"Migração recusada: {erro}", file=sys.stderr)
+        return 2
     try:
         import psycopg  # type: ignore
-    except ImportError as exc:  # pragma: no cover - execução direta
-        raise SystemExit(
-            "Dependência ausente: instale 'psycopg[binary]' no ambiente atual."
-        ) from exc
-
-    total = migrar(args, conectar_postgres=psycopg.connect)
+    except ImportError:
+        print("Dependência ausente: psycopg[binary].", file=sys.stderr)
+        return 2
+    try:
+        total = migrar(args, conectar_postgres=psycopg.connect, senha_postgres=senha)
+    except ErroMigracao as erro:
+        print(f"Migração não concluída normalmente: {erro}", file=sys.stderr)
+        return 1
+    except Exception:
+        # Exceções de driver podem conter SQL, credenciais, nomes ou registros.
+        print("Migração falhou antes da confirmação normal; inspecione o destino autorizado.",
+              file=sys.stderr)
+        return 1
     print(f"Migração concluída. Total de registros inseridos: {total}")
     return 0
 

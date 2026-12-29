@@ -1124,11 +1124,12 @@ class MigracaoOrigemSQLiteTests(unittest.TestCase):
         self.migracao = migracao
         self.args = Namespace(sqlite_path=str(self.banco), pg_host="sintetico.invalid",
                               pg_port=5432, pg_db="sintetico", pg_user="teste",
-                              pg_password="nao-real", truncate=False)
+                              pg_schema="equipalvo_migracao_teste",
+                              confirmar_homologacao=True, truncate=False)
         self.pg = MagicMock()
-        self.pg.__enter__.return_value = self.pg
-        self.pg.__exit__.return_value = False
+        self.pg.autocommit = False
         self.cur = self.pg.cursor.return_value.__enter__.return_value
+        self.cur.fetchone.return_value = ("sintetico", "teste", "teste", "off")
         self.conectar_pg = Mock(return_value=self.pg)
         self.addCleanup(self._verificar_livre)
 
@@ -1145,15 +1146,21 @@ class MigracaoOrigemSQLiteTests(unittest.TestCase):
 
     def _migrar(self):
         with redirect_stdout(StringIO()):
-            return self.migracao.migrar(self.args, conectar_postgres=self.conectar_pg)
+            return self.migracao.migrar(self.args, conectar_postgres=self.conectar_pg,
+                                         senha_postgres="nao-real")
 
     def test_origem_explicita_sem_default(self):
-        with patch.object(self.migracao, "_load_env_file"), redirect_stderr(StringIO()):
+        destino = ["--pg-host", self.args.pg_host, "--pg-port", str(self.args.pg_port),
+                   "--pg-db", self.args.pg_db, "--pg-user", self.args.pg_user,
+                   "--pg-schema", self.args.pg_schema, "--confirmar-homologacao"]
+        with redirect_stderr(StringIO()):
             with self.assertRaises(SystemExit) as erro:
-                self.migracao.parse_args([])
+                self.migracao.parse_args(destino)
             self.assertEqual(erro.exception.code, 2)
             self.assertEqual(self.migracao.parse_args(
-                ["--sqlite-path", str(self.banco)]).sqlite_path, str(self.banco))
+                destino + ["--sqlite-path", str(self.banco)]).sqlite_path, str(self.banco))
+            with self.assertRaises(SystemExit):
+                self.migracao.parse_args(destino + ["--sqlite-path", str(self.banco), "--truncate"])
         self.conectar_pg.assert_not_called()
 
     def test_origem_ausente_e_ocupada_nao_abrem_destino(self):
@@ -1184,7 +1191,7 @@ class MigracaoOrigemSQLiteTests(unittest.TestCase):
         insercoes = {}
         def inserir(sql, rows):
             insercoes[sql] = list(rows)
-            if "INSERT INTO equipamentos " in sql:
+            if 'INSERT INTO "equipalvo_migracao_teste".equipamentos ' in sql:
                 # Após ler a primeira tabela, outro escritor confirma
                 # evento e equipamento. O snapshot não pode misturar versões.
                 with closing(conectar(self.banco)) as escritor:
@@ -1199,11 +1206,7 @@ class MigracaoOrigemSQLiteTests(unittest.TestCase):
                     capture_output=True, text=True, check=True, timeout=15)
                 self.assertEqual(json.loads(resultado.stdout), "ocupado")
         self.cur.executemany.side_effect = inserir
-        def sair(tipo, erro, tb):
-            self.assertIsNone(tipo)
-            self._verificar_livre()
-            return False
-        self.pg.__exit__.side_effect = sair
+        self.pg.commit.side_effect = self._verificar_livre
         with patch.object(sqlite3, "connect", wraps=conectar) as abrir:
             self.assertEqual(self._migrar(), 1)
             self.assertEqual(abrir.call_args.args[0], self.banco.as_uri() + "?mode=ro")
@@ -1212,7 +1215,9 @@ class MigracaoOrigemSQLiteTests(unittest.TestCase):
         with closing(conectar(self.banco)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM eventos").fetchone(), (1,))
             self.assertEqual(conn.execute("SELECT count(*) FROM equipamentos").fetchone(), (2,))
-        self.pg.__exit__.assert_called_once_with(None, None, None)
+        self.pg.commit.assert_called_once_with()
+        self.pg.rollback.assert_not_called()
+        self.pg.close.assert_called_once_with()
 
     def test_falha_conexao_pg_libera_origem(self):
         self._criar()
@@ -1230,7 +1235,9 @@ class MigracaoOrigemSQLiteTests(unittest.TestCase):
                 self.cur.executemany.side_effect = RuntimeError("carga") if ponto == "carga" else None
                 with self.assertRaisesRegex(RuntimeError, ponto):
                     self._migrar()
-                self.assertIs(self.pg.__exit__.call_args.args[0], RuntimeError)
+                self.pg.rollback.assert_called_once_with()
+                self.pg.commit.assert_not_called()
+                self.pg.close.assert_called_once_with()
                 self._verificar_livre()
 
     def test_falha_fechamento_origem_impede_commit_normal_pg(self):
@@ -1244,11 +1251,131 @@ class MigracaoOrigemSQLiteTests(unittest.TestCase):
             with patch.object(protegido.ConexaoSQLiteProtegida, "fechar", falhar):
                 with self.assertRaisesRegex(RuntimeError, "fechamento pendente"):
                     self._migrar()
-            self.assertIs(self.pg.__exit__.call_args.args[0], RuntimeError)
+            self.pg.rollback.assert_called_once_with()
+            self.pg.commit.assert_not_called()
+            self.pg.close.assert_called_once_with()
             self.assertEqual(len(pendentes), 1)
         finally:
             for sessao in pendentes:
                 fechar(sessao)
+        self._verificar_livre()
+
+
+    def test_destino_invalido_ou_destrutivo_recusa_antes_de_io(self):
+        for campo, valor in (("truncate", True), ("confirmar_homologacao", False),
+                             ("pg_schema", "public"), ("pg_schema", "equipalvo_migracao_x; DROP"),
+                             ("pg_host", "a,b"), ("pg_db", "host=outro"), ("pg_port", 0)):
+            with self.subTest(campo=campo, valor=valor), \
+                 patch.object(self.args, campo, valor), \
+                 patch.object(self.migracao, "abrir_conexao_operacional") as abrir:
+                with self.assertRaises(self.migracao.ErroMigracao):
+                    self._migrar()
+                abrir.assert_not_called()
+        self.conectar_pg.assert_not_called()
+
+    def test_destino_explicitamente_novo_e_identidade_conferida(self):
+        self._criar()
+        self.assertEqual(self._migrar(), 1)
+        opcoes = self.conectar_pg.call_args.kwargs
+        self.assertEqual(opcoes["host"], self.args.pg_host)
+        self.assertEqual(opcoes["dbname"], self.args.pg_db)
+        self.assertEqual(opcoes["sslmode"], "verify-full")
+        self.assertEqual(opcoes["gssencmode"], "disable")
+        comandos = [c.args[0] for c in self.cur.execute.call_args_list]
+        self.assertIn('CREATE SCHEMA "equipalvo_migracao_teste"', comandos)
+        self.assertEqual(sum(x.startswith('CREATE TABLE "equipalvo_migracao_teste".')
+                             for x in comandos), 5)
+        self.assertFalse(any("IF NOT EXISTS" in x or "TRUNCATE" in x or "setval" in x
+                             for x in comandos))
+        self.assertTrue(all('REFERENCES "equipalvo_migracao_teste".' in x
+                            for x in comandos if "REFERENCES" in x))
+        self.pg.commit.assert_called_once_with()
+        self.pg.rollback.assert_not_called()
+
+    def test_identidade_divergente_e_autocommit_recusam_ddl(self):
+        self._criar()
+        for identidade, autocommit in ((("outro", "teste", "teste", "off"), False),
+                                        (("sintetico", "teste", "outro", "off"), False),
+                                        (("sintetico", "teste", "teste", "on"), False),
+                                        (("sintetico", "teste", "teste", "off"), True)):
+            with self.subTest(identidade=identidade, autocommit=autocommit):
+                self.pg.reset_mock()
+                self.pg.autocommit = autocommit
+                self.cur.fetchone.return_value = identidade
+                with self.assertRaises(self.migracao.ErroMigracao):
+                    self._migrar()
+                self.assertFalse(any(c.args[0].startswith("CREATE")
+                                     for c in self.cur.execute.call_args_list))
+                self.pg.rollback.assert_called_once_with()
+                self.pg.commit.assert_not_called()
+                self.pg.close.assert_called_once_with()
+
+    def test_schema_existente_nao_reutilizado(self):
+        self._criar()
+        def executar(sql):
+            if sql.startswith("CREATE SCHEMA"):
+                raise RuntimeError("schema existente")
+        self.cur.execute.side_effect = executar
+        with self.assertRaisesRegex(RuntimeError, "schema existente"):
+            self._migrar()
+        self.assertFalse(any(c.args[0].startswith("CREATE TABLE")
+                             for c in self.cur.execute.call_args_list))
+        self.cur.executemany.assert_not_called()
+        self.pg.rollback.assert_called_once_with()
+        self.pg.commit.assert_not_called()
+
+    def test_sequencia_preserva_marca_historica_e_vazia(self):
+        self._criar()
+        with closing(sqlite3.connect(self.banco)) as conn:
+            conn.execute("INSERT INTO equipamentos (id,codigo_barras,nome,data_cadastro) "
+                         "VALUES (40,'B','Cadeira','hoje')")
+            conn.execute("DELETE FROM equipamentos WHERE id=40")
+            conn.commit()
+        self.assertEqual(self._migrar(), 1)
+        comandos = [c.args[0] for c in self.cur.execute.call_args_list]
+        self.assertIn('ALTER SEQUENCE "equipalvo_migracao_teste".equipamentos_id_seq RESTART WITH 41',
+                      comandos)
+        self.assertIn('ALTER SEQUENCE "equipalvo_migracao_teste".eventos_id_seq RESTART WITH 1',
+                      comandos)
+        self.assertEqual(sum(x.startswith("ALTER SEQUENCE") for x in comandos), 5)
+
+    def test_sequencia_esgotada_recusa_antes_de_pg(self):
+        self._criar()
+        with closing(sqlite3.connect(self.banco)) as conn:
+            conn.execute("UPDATE sqlite_sequence SET seq=2147483647 WHERE name='equipamentos'")
+            conn.commit()
+        with self.assertRaisesRegex(self.migracao.ErroMigracao, "sequencia_origem_invalida"):
+            self._migrar()
+        self.conectar_pg.assert_not_called()
+
+    def test_commit_ambiguo_sem_retry_ou_alegacao_de_rollback(self):
+        self._criar()
+        self.pg.commit.side_effect = OSError("resposta perdida")
+        with self.assertRaisesRegex(self.migracao.ErroMigracao, "commit_destino_indeterminado"):
+            self._migrar()
+        self.pg.commit.assert_called_once_with()
+        self.pg.rollback.assert_not_called()
+        self.pg.close.assert_called_once_with()
+        self.conectar_pg.assert_called_once()
+        self._verificar_livre()
+
+    def test_rollback_falho_e_fechamento_apos_commit_sao_distintos(self):
+        self._criar()
+        self.cur.executemany.side_effect = RuntimeError("carga")
+        self.pg.rollback.side_effect = OSError("rollback")
+        with self.assertRaisesRegex(self.migracao.ErroMigracao, "rollback_destino_nao_confirmado"):
+            self._migrar()
+        self.pg.commit.assert_not_called()
+        self.pg.close.assert_called_once_with()
+        self.pg.reset_mock()
+        self.cur.executemany.side_effect = None
+        self.pg.rollback.side_effect = None
+        self.pg.close.side_effect = OSError("close")
+        with self.assertRaisesRegex(self.migracao.ErroMigracao,
+                                    "commit_confirmado_fechamento_destino_pendente"):
+            self._migrar()
+        self.pg.commit.assert_called_once_with()
+        self.pg.rollback.assert_not_called()
         self._verificar_livre()
 
 
