@@ -158,6 +158,50 @@ class ClienteAutenticadoTest(unittest.TestCase):
         with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
             self.c.verificar_offline()
 
+    def test_pacote_futuro_recusado_no_limite_inferior(self):
+        self.f.f.f.t += 2
+        self.renovar()
+        def consultar(pedido, prova):
+            return self.f.alterar_assinado(self.f.e.responder(pedido, prova),
+                agora=self.ctx.agora+1, expira_em=self.ctx.agora+31)
+        with self.assertRaisesRegex(p.Recusa, "chave_fora_da_validade"):
+            self.sync(consultar=consultar)
+        with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
+            self.c.verificar_offline()
+
+    def test_vigencia_comercial_vence_antes_da_ancora(self):
+        # Ajuste administrativo sintético antes de renovar o pacote.
+        with self.a.registro.transacao(gravar=True) as d:
+            l = d["licencas"][self.ctx.licenca]
+            l["plano"], l["fim"] = "anual", self.ctx.agora+5
+        self.renovar()
+        ev = self.sync()
+        self.assertEqual(ev.valida_ate, self.ctx.agora+5)
+        self.f.tick += 4*1_000_000_000
+        with self.assertRaises(p.Recusa):
+            self.c.verificar_offline()
+        with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
+            self.c.verificar_offline()
+
+    def test_referencia_expira_apos_commit_antes_de_liberar(self):
+        original = self.reg._confirmar_referencia
+        n = 0
+        def lento(db):
+            nonlocal n
+            original(db)
+            n += 1
+            if n == 3:
+                self.f.tick += 29*1_000_000_000
+        self.reg._confirmar_referencia = lento
+        try:
+            with self.assertRaisesRegex(p.Recusa, "vigencia_invalida"):
+                self.sync()
+        finally:
+            self.reg._confirmar_referencia = original
+        self.assertEqual(n, 3)
+        with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
+            self.c.verificar_offline()
+
     def test_referencia_expira_durante_obtencao_pacote(self):
         def obter(_):
             self.f.tick += 29*1_000_000_000
@@ -237,6 +281,18 @@ class ClienteAutenticadoTest(unittest.TestCase):
         (self.f.f.id.pasta/"identidade-v2.protegida").unlink()
         with self.assertRaisesRegex(p.Recusa, "identidade_indisponivel"):
             self.c.verificar_offline()
+
+    def test_negativa_de_tentativa_substituida_bloqueia_a_nova(self):
+        outro = self.cliente()
+        def consultar(pedido, prova):
+            wire = self.f.e.responder(pedido, prova)
+            self.sync(outro)
+            return self.f.alterar_assinado(wire, bloqueio_terminal=True)
+        with self.assertRaisesRegex(p.Recusa, "tentativa_substituida"):
+            self.sync(consultar=consultar)
+        self.assertTrue(self.estado()[1]["terminal"])
+        with self.assertRaisesRegex(p.Recusa, "bloqueio_terminal"):
+            outro.verificar_offline()
 
     def test_concorrencia_substitui_tentativa_antiga(self):
         outro = self.cliente()

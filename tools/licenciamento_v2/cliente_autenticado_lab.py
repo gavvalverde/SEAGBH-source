@@ -28,11 +28,11 @@ class ClienteAutenticadoLab:
                  ativacao, dispositivo, posse_sha256, monotono=monotonic_ns):
         _validar_pin(pin, raiz)
         p._exigir(type(registro) is RegistroAutoridade
+                  and all(p._uuid(x) for x in (empresa, licenca, ativacao, dispositivo))
                   and registro.identidade == "lab-seg02e2b-"+ativacao
                   and type(identidade) is IdentidadeInstalacaoLab
                   and identidade.autoridade == raiz.autoridade
                   and identidade.dispositivo == dispositivo
-                  and all(p._uuid(x) for x in (empresa, licenca, ativacao, dispositivo))
                   and p._hex(posse_sha256) and p._digest(pin.publica) != posse_sha256,
                   "contexto_invalido")
         self.registro, self.raiz, self.pin = registro, raiz, pin
@@ -139,7 +139,7 @@ class ClienteAutenticadoLab:
 
     def _verificar(self, geracao, sessao, ref, pacote, *, online):
         """Persiste negativa antes de devolver recusa. Revalida os dois extremos."""
-        erro, ev = None, None
+        erro, ev, prazo_final = None, None, None
         with self.registro.transacao(gravar=True) as d:
             s = self._estado(d)
             try:
@@ -178,6 +178,7 @@ class ClienteAutenticadoLab:
                 else:
                     p._exigir(ev.situacao == "ativa", "regularizacao_incompativel")
                 p._exigir(ev.valida_ate > superior, "vigencia_invalida")
+                prazo_final = prazo
             except p.Recusa as exc:
                 erro = exc
                 if s["geracao"] == geracao or s["terminal"]:
@@ -187,10 +188,10 @@ class ClienteAutenticadoLab:
         # A escrita pode consumir tempo. Reamostra após commit antes de liberar.
         # Se cruzar prazo de regularização, registra terminal em outra transação.
         inferior, superior = sessao.limites()
-        if ref.regularizar_ate is not None and superior >= ref.regularizar_ate:
+        if prazo_final is not None and superior >= prazo_final:
             with self.registro.transacao(gravar=True) as d:
                 s = self._estado(d)
-                self._prazo(s, ref.regularizar_ate)
+                self._prazo(s, prazo_final)
                 s["terminal"], s["geracao"] = True, None
             raise p.Recusa("bloqueio_terminal")
         p._exigir(superior < min(self.pin.fim, inferior+p.MAX_OFFLINE,
