@@ -63,6 +63,100 @@ class DatabaseSQLiteProtegidoTests(unittest.TestCase):
         self.addCleanup(db.fechar)
         return db
 
+
+    def test_configuracao_sessao_sqlite_fixa_caminho_e_backend(self):
+        outro = self.banco.with_name("outro.db")
+        with patch.object(database, "_load_env_file") as carregar, \
+             patch.object(database, "get_db_path", return_value=str(self.banco)) as caminho, \
+             patch.dict(os.environ, {"SEAGBH_DB_ENGINE": "sqlite"}, clear=True):
+            principal = database.Database()
+            self.addCleanup(principal.fechar)
+            config = principal.configuracao_sessao
+            principal.cadastrar_equipamento("FIXO", "Mesa", "", "")
+            os.environ["SEAGBH_DB_ENGINE"] = "postgres"
+            caminho.return_value = str(outro)
+            with patch.object(database, "psycopg") as driver:
+                worker = database.Database(_configuracao=config)
+                try:
+                    self.assertEqual(worker.backend, "sqlite")
+                    self.assertIs(worker.configuracao_sessao, config)
+                    self.assertIsNot(worker.conn, principal.conn)
+                    self.assertEqual(worker.cursor.execute(
+                        "SELECT codigo_barras FROM equipamentos").fetchall(), [("FIXO",)])
+                finally:
+                    worker.fechar()
+                driver.connect.assert_not_called()
+            carregar.assert_called_once()
+            caminho.assert_called_once()
+        self.assertFalse(outro.exists())
+        self.assertFalse(config.protegido)
+        with self.assertRaises(AttributeError):
+            config.caminho = str(outro)
+
+    def test_configuracao_protegida_preserva_modo_sem_fallback(self):
+        principal = self.abrir()
+        config = principal.configuracao_sessao
+        self.assertTrue(config.protegido)
+        self.assertEqual(config.caminho, str(self.banco))
+        principal.fechar()
+        with adquirir_manutencao(backend="sqlite", banco=self.banco), \
+             patch.object(database, "_load_env_file") as carregar, \
+             patch.object(database, "get_db_path") as caminho, \
+             patch.object(sqlite3, "connect") as conectar:
+            from src.core.barreira_sqlite import ErroBarreira
+            with self.assertRaises(ErroBarreira):
+                database.Database(_configuracao=config)
+            carregar.assert_not_called()
+            caminho.assert_not_called()
+            conectar.assert_not_called()
+        worker = database.Database(_configuracao=config)
+        try:
+            self.assertEqual(worker.configuracao_sessao, config)
+            self.assertEqual(worker.banco_backup_protegido, self.banco)
+        finally:
+            worker.fechar()
+
+    def test_configuracao_postgres_fixa_parametros_sem_representar_senha(self):
+        driver = Mock()
+        driver.connect.side_effect = [Mock(), Mock()]
+        with patch.object(database, "psycopg", driver), \
+             patch.object(database, "_load_env_file") as carregar, \
+             patch.object(database.Database, "_criar_tabelas"), \
+             patch.object(database.Database, "_atualizar_estrutura"), \
+             patch.object(sqlite3, "connect") as conectar, \
+             patch.dict(os.environ, {"SEAGBH_DB_ENGINE": "postgresql",
+                 "SEAGBH_DB_HOST": "sintetico.invalid", "SEAGBH_DB_PORT": "5433",
+                 "SEAGBH_DB_NAME": "sintetico", "SEAGBH_DB_USER": "usuario",
+                 "SEAGBH_DB_PASSWORD": "senha-sintetica-nao-real",
+                 "SEAGBH_DB_TIMEOUT": "7"}, clear=True):
+            principal = database.Database()
+            self.addCleanup(principal.fechar)
+            config = principal.configuracao_sessao
+            os.environ.clear()
+            os.environ.update({"SEAGBH_DB_ENGINE": "sqlite", "SEAGBH_DB_HOST": "outro.invalid"})
+            worker = database.Database(_configuracao=config)
+            try:
+                self.assertEqual(worker.backend, "postgres")
+                self.assertIsNot(worker.conn, principal.conn)
+                self.assertEqual(driver.connect.call_args_list[0], driver.connect.call_args_list[1])
+                self.assertNotIn("senha-sintetica-nao-real", repr(config))
+                self.assertNotIn("sintetico.invalid", str(config))
+            finally:
+                worker.fechar()
+            carregar.assert_called_once()
+            conectar.assert_not_called()
+
+    def test_configuracao_invalida_ou_ambigua_recusada_antes_de_io(self):
+        with patch.object(database, "_load_env_file") as carregar, \
+             patch.object(sqlite3, "connect") as conectar:
+            for kwargs in ({"_configuracao": object()},
+                           {"_configuracao": database._ConfiguracaoSessao("sqlite", str(self.banco)),
+                            "banco_sqlite_protegido": self.banco}):
+                with self.subTest(kwargs=tuple(kwargs)), self.assertRaises(ValueError):
+                    database.Database(**kwargs)
+            carregar.assert_not_called()
+            conectar.assert_not_called()
+
     def sondar(self, acao="manutencao"):
         resultado = subprocess.run(
             [sys.executable, "-B", "-W", "error::ResourceWarning", "-c",
