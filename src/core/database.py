@@ -497,6 +497,26 @@ class Database:
             self._reverter_operacao_composta(erro)
             raise
 
+    def _executar_escrita_simples(self, sql, parametros, *, recuperar_postgres=False):
+        """Delimita a escrita SQLite e impede commit de transação residual.
+
+        BEGIN IMMEDIATE falha se já houver transação; a recuperação existente
+        reverte a pendência ou bloqueia a conexão. Não há suporte a aninhamento.
+        O PostgreSQL mantém a política de recuperação anterior de cada método.
+        """
+        if self.backend == "sqlite":
+            with self._transacao_movimentacao():
+                self.cursor.execute(sql, parametros)
+            return
+
+        try:
+            self.cursor.execute(sql, parametros)
+            self.conn.commit()
+        except BaseException as erro:
+            if recuperar_postgres:
+                self._reverter_operacao_composta(erro)
+            raise
+
     def _travar_evento(self, evento_id):
         lock = " FOR UPDATE" if self.backend == "postgres" else ""
         self.cursor.execute("SELECT status FROM eventos WHERE id = ?" + lock, (evento_id,))
@@ -648,16 +668,12 @@ class Database:
 
     def atualizar_evento(self, evento_id, nome, local, resp, inicio, fim):
         validar_periodo_evento(inicio, fim)
-        try:
-            self.cursor.execute(
-                """UPDATE eventos SET nome_evento=?, local_evento=?,
-                   responsavel=?, data_inicio=?, data_fim=? WHERE id=?""",
-                (nome, local, resp, inicio, fim, evento_id),
-            )
-            self.conn.commit()
-        except BaseException as erro:
-            self._reverter_operacao_composta(erro)
-            raise
+        self._executar_escrita_simples(
+            """UPDATE eventos SET nome_evento=?, local_evento=?,
+               responsavel=?, data_inicio=?, data_fim=? WHERE id=?""",
+            (nome, local, resp, inicio, fim, evento_id),
+            recuperar_postgres=True,
+        )
 
     def remover_evento(self, evento_id):
         with self._transacao_movimentacao():
@@ -721,14 +737,13 @@ class Database:
         return self.cursor.fetchall()
 
     def cadastrar_equipamento(self, codigo, nome, descricao, localizacao):
-        self.cursor.execute(
+        self._executar_escrita_simples(
             """INSERT INTO equipamentos
                (codigo_barras, nome, descricao, localizacao, data_cadastro)
                VALUES (?, ?, ?, ?, ?)""",
             (codigo, nome, descricao, localizacao,
              datetime.now().strftime("%d/%m/%Y %H:%M")),
         )
-        self.conn.commit()
 
     def obter_id_por_codigo(self, codigo: str) -> int | None:
         """Busca o código de barras como texto exato, incluindo zeros à esquerda."""
@@ -846,11 +861,10 @@ class Database:
     # ── Equipamentos – extras ────────────────────────────────────────────
 
     def editar_equipamento(self, equip_id, nome, descricao, localizacao):
-        self.cursor.execute(
+        self._executar_escrita_simples(
             "UPDATE equipamentos SET nome=?, descricao=?, localizacao=? WHERE id=?",
             (nome, descricao, localizacao, equip_id),
         )
-        self.conn.commit()
 
     def remover_equipamento(self, equip_id):
         """Preserva a política legada de exclusão para itens não ambíguos."""
@@ -1017,8 +1031,7 @@ class Database:
         if evento_id is None:
             raise ValueError("evento_id não pode ser None")
         
-        self.cursor.execute("UPDATE eventos SET notas=? WHERE id=?", (conteudo, evento_id))
-        self.conn.commit()
+        self._executar_escrita_simples("UPDATE eventos SET notas=? WHERE id=?", (conteudo, evento_id))
 
     # ── Localização de equipamento ────────────────────────────────────────
 
@@ -1144,13 +1157,12 @@ class Database:
         return self.cursor.fetchall()
 
     def registrar_auditoria(self, tabela, item_id, acao, detalhes=""):
-        self.cursor.execute(
+        self._executar_escrita_simples(
             """INSERT INTO auditoria (tabela, item_id, acao, detalhes, data)
                VALUES (?, ?, ?, ?, ?)""",
             (tabela, item_id, acao.upper(), detalhes,
              datetime.now().strftime("%d/%m/%Y %H:%M:%S")),
         )
-        self.conn.commit()
 
     # ── Ciclo de vida ─────────────────────────────────────────────────────
 
