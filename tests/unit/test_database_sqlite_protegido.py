@@ -844,3 +844,169 @@ class TestCicloTransacaoMovimentacao(unittest.TestCase):
         self.db.fechar()
         self.assertEqual(self.conn.commits, commits)
         self.assertEqual(self._ler("SELECT codigo_barras FROM equipamentos"), [])
+
+class DiagnosticoEsquemaSQLiteTests(unittest.TestCase):
+    """Sem abrir banco operacional: DDL real e variantes sintéticas."""
+
+    def setUp(self):
+        self.banco = Path(self.enterContext(tempfile.TemporaryDirectory())) / "diagnostico.db"
+        from src.core import esquema_sqlite
+        self.mod = esquema_sqlite
+
+    def criar_atual(self):
+        with patch.object(database, "_load_env_file"), \
+             patch.object(database, "get_db_path", return_value=str(self.banco)), \
+             patch.dict(os.environ, {"SEAGBH_DB_ENGINE": "sqlite"}, clear=True):
+            db = database.Database()
+        db.fechar()
+
+    def escrever(self, sql):
+        with closing(sqlite3.connect(self.banco)) as conn:
+            conn.executescript(sql)
+
+    def diagnosticar(self):
+        with closing(sqlite3.connect(self.banco.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute("BEGIN")
+            antes = conn.execute("SELECT type, name, sql FROM main.sqlite_schema ORDER BY name").fetchall()
+            estado = self.mod.diagnosticar_esquema(conn)
+            self.assertTrue(conn.in_transaction)
+            self.assertEqual(conn.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(conn.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            self.assertEqual(conn.execute("SELECT type, name, sql FROM main.sqlite_schema ORDER BY name").fetchall(), antes)
+            self.assertEqual(conn.total_changes, 0)
+            self.assertFalse(estado.compatibilidade_comprovada)
+            conn.rollback()
+            return estado
+
+    def codigos(self, resultado):
+        return {a.codigo for a in resultado.achados}
+
+    def test_esquema_vazio_e_atual(self):
+        self.escrever("")
+        vazio = self.diagnosticar()
+        self.assertEqual(vazio.estado, self.mod.EstadoEsquema.VAZIO)
+        self.assertEqual(vazio.achados, ())
+        self.criar_atual()
+        atual = self.diagnosticar()
+        self.assertEqual(atual.estado, self.mod.EstadoEsquema.ESTRUTURA_RECONHECIDA)
+        self.assertEqual(atual.achados, ())
+        self.assertEqual(atual.versao_contrato, 1)
+
+    def test_esquema_legado_somente_colunas_migraveis(self):
+        self.criar_atual()
+        self.escrever("ALTER TABLE eventos DROP COLUMN local_evento; ALTER TABLE eventos DROP COLUMN notas;")
+        resultado = self.diagnosticar()
+        self.assertEqual(resultado.estado, self.mod.EstadoEsquema.LEGADO_MIGRAVEL)
+        self.assertEqual(resultado.migracoes_conhecidas, ("local_evento", "notas"))
+        self.assertEqual(resultado.achados, ())
+
+    def test_versao_desconhecida_e_objeto_extra_nao_autorizam(self):
+        self.criar_atual()
+        self.escrever("PRAGMA user_version=99; PRAGMA application_id=123; CREATE TABLE extra_privado(id);")
+        resultado = self.diagnosticar()
+        self.assertEqual(resultado.estado, self.mod.EstadoEsquema.NAO_COMPROVADO)
+        self.assertEqual(self.codigos(resultado), {
+            "user_version_nao_reconhecida", "application_id_nao_reconhecido",
+            "objeto_extra_nao_avaliado"})
+        self.assertNotIn("extra_privado", repr(resultado))
+
+    def test_orfao_sem_fk_e_tipo_nulo_detectados_independentemente(self):
+        self.criar_atual()
+        self.escrever("""
+            DROP TABLE movimentacoes;
+            CREATE TABLE movimentacoes(
+              id INTEGER PRIMARY KEY, evento_id INTEGER NOT NULL,
+              equipamento_id INTEGER NOT NULL, data_movimentacao TEXT NOT NULL,
+              tipo TEXT CHECK(tipo IN ('saida','retorno')));
+            INSERT INTO movimentacoes VALUES (1, 88, 99, 'sintetico', NULL);
+        """)
+        with closing(sqlite3.connect(self.banco)) as conn:
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        resultado = self.diagnosticar()
+        self.assertEqual(resultado.estado, self.mod.EstadoEsquema.INCOMPATIVEL)
+        self.assertIn("chaves_estrangeiras_incompativeis", self.codigos(resultado))
+        self.assertIn("tipo_movimentacao_invalido", self.codigos(resultado))
+        self.assertEqual({a.coluna for a in resultado.achados if a.codigo == "referencia_logica_invalida"},
+                         {"evento_id", "equipamento_id"})
+        self.assertNotIn("sintetico", repr(resultado))
+
+    def test_unique_parcial_nao_substitui_restricao(self):
+        self.criar_atual()
+        self.escrever("""
+            DROP TABLE equipamentos;
+            CREATE TABLE equipamentos(id INTEGER PRIMARY KEY, codigo_barras TEXT NOT NULL,
+              nome TEXT NOT NULL, descricao TEXT, localizacao TEXT, data_cadastro TEXT NOT NULL);
+            CREATE UNIQUE INDEX parcial ON equipamentos(codigo_barras) WHERE nome='A';
+        """)
+        self.assertIn("codigo_barras_sem_unique_esperado", self.codigos(self.diagnosticar()))
+
+    def test_view_nao_e_tabela_e_nao_e_consultada(self):
+        self.criar_atual()
+        self.escrever("DROP TABLE auditoria; CREATE VIEW auditoria AS SELECT * FROM inexistente;")
+        resultado = self.diagnosticar()
+        self.assertEqual(resultado.estado, self.mod.EstadoEsquema.INCOMPATIVEL)
+        self.assertIn("tipo_tabela_incompativel", self.codigos(resultado))
+
+    def test_coluna_tipo_nulabilidade_e_pk_incompativeis(self):
+        self.criar_atual()
+        self.escrever("""
+            DROP TABLE auditoria;
+            CREATE TABLE auditoria(id TEXT, tabela TEXT, item_id INTEGER NOT NULL,
+                acao TEXT NOT NULL, detalhes TEXT, data TEXT NOT NULL, usuario TEXT);
+        """)
+        self.assertTrue({"tipo_declarado_incompativel", "nulabilidade_incompativel",
+                         "chave_primaria_incompativel"} <= self.codigos(self.diagnosticar()))
+
+    def test_coluna_gerada_e_trigger_nao_avaliados(self):
+        self.criar_atual()
+        self.escrever("""
+            ALTER TABLE equipamentos ADD COLUMN derivado TEXT GENERATED ALWAYS AS (nome) VIRTUAL;
+            CREATE TRIGGER tr_sintetico AFTER INSERT ON eventos BEGIN SELECT 1; END;
+        """)
+        resultado = self.diagnosticar()
+        self.assertTrue({"coluna_oculta_ou_gerada", "trigger_nao_avaliado"} <= self.codigos(resultado))
+        self.assertNotIn("tr_sintetico", repr(resultado))
+
+    def test_exige_transacao_e_configuracao_preserva_row_factory(self):
+        self.criar_atual()
+        with closing(sqlite3.connect(self.banco)) as conn:
+            with self.assertRaisesRegex(self.mod.ErroDiagnosticoEsquema, "transacao_leitura_necessaria"):
+                self.mod.diagnosticar_esquema(conn)
+            conn.execute("BEGIN")
+            with self.assertRaisesRegex(self.mod.ErroDiagnosticoEsquema, "configuracao_leitura_necessaria"):
+                self.mod.diagnosticar_esquema(conn)
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.row_factory = sqlite3.Row
+            self.assertEqual(self.mod.diagnosticar_esquema(conn).estado,
+                             self.mod.EstadoEsquema.ESTRUTURA_RECONHECIDA)
+            self.assertIs(conn.row_factory, sqlite3.Row)
+            self.assertTrue(conn.in_transaction)
+
+    def test_snapshot_nao_confunde_commit_concorrente(self):
+        self.criar_atual()
+        with closing(sqlite3.connect(self.banco)) as leitor:
+            leitor.execute("PRAGMA query_only=ON")
+            leitor.execute("PRAGMA trusted_schema=OFF")
+            leitor.execute("BEGIN")
+            leitor.execute("SELECT count(*) FROM main.sqlite_schema").fetchone()
+            self.escrever("PRAGMA user_version=99;")
+            self.assertEqual(self.mod.diagnosticar_esquema(leitor).estado,
+                             self.mod.EstadoEsquema.ESTRUTURA_RECONHECIDA)
+            leitor.rollback()
+        self.assertEqual(self.diagnosticar().estado, self.mod.EstadoEsquema.NAO_COMPROVADO)
+
+    def test_falha_sqlite_nao_vira_resultado_limpo(self):
+        self.criar_atual()
+        with closing(sqlite3.connect(self.banco)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute("BEGIN")
+            conn.set_authorizer(lambda *_: sqlite3.SQLITE_DENY)
+            with self.assertRaisesRegex(self.mod.ErroDiagnosticoEsquema, "consulta_sqlite_falhou"):
+                self.mod.diagnosticar_esquema(conn)
+            self.assertTrue(conn.in_transaction)
+
