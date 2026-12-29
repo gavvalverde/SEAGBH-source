@@ -265,7 +265,8 @@ class Database:
 
     def __init__(self, *, banco_sqlite_protegido: str | Path | None = None,
                  _configuracao: _ConfiguracaoSessao | None = None,
-                 sqlite_somente_existente: bool = False):
+                 sqlite_somente_existente: bool = False,
+                 _consulta_protegida: bool = False):
         """Inicializa conexão com banco de dados.
 
         Um caminho explícito seleciona o SQLite protegido para homologação.
@@ -280,6 +281,12 @@ class Database:
                 type(_configuracao) is not _ConfiguracaoSessao
                 or banco_sqlite_protegido is not None):
             raise ValueError("configuracao_sessao_invalida")
+        if type(_consulta_protegida) is not bool or (
+                _consulta_protegida and (
+                    _configuracao is None or _configuracao.backend != "sqlite"
+                    or not _configuracao.protegido or not _configuracao.somente_existente)):
+            raise ValueError("modo_consulta_sqlite_invalido")
+        self._consulta_protegida = _consulta_protegida
         self._configuracao_sessao = (
             _resolver_configuracao(banco_sqlite_protegido,
                                    somente_existente=sqlite_somente_existente)
@@ -339,11 +346,20 @@ class Database:
     def _inicializar_sqlite_protegido(self, banco: str | Path) -> None:
         from .conexao_sqlite_protegida import abrir_conexao_operacional
 
-        opcoes = {"somente_existente": True} if self._configuracao_sessao.somente_existente else {}
+        if self._consulta_protegida:
+            opcoes = {"somente_leitura": True}
+        else:
+            opcoes = {"somente_existente": True} if self._configuracao_sessao.somente_existente else {}
         sessao = abrir_conexao_operacional(banco=banco, **opcoes)
         try:
             self.backend = "sqlite"
             self.conn = self.cursor = _AcessoSQLiteProtegido(sessao)
+            if self._consulta_protegida:
+                # O worker não inicializa, migra nem muda o journal do banco.
+                # O snapshot é fechado pela própria thread, sem commit.
+                self._configuracao_sessao = replace(
+                    self._configuracao_sessao, caminho=str(sessao.banco))
+                return
             self.cursor.execute("PRAGMA foreign_keys = ON")
             self.cursor.execute("PRAGMA foreign_keys")
             if self.cursor.fetchone() != (1,):
