@@ -515,6 +515,43 @@ class EncerramentoGUI(unittest.TestCase):
         self.assertEqual(ordem, [("interno", QDialog.DialogCode.Rejected),
                                  ("externo", QDialog.DialogCode.Rejected), ("banco", True)])
 
+
+    def test_sessao_padrao_fixa_origem_workers_e_backup(self):
+        outro = self.raiz / "outro.db"
+        with patch.object(database, "_load_env_file") as carregar, \
+             patch.object(database, "get_db_path", return_value=str(self.banco)) as caminho, \
+             patch.dict(os.environ, {"SEAGBH_DB_ENGINE": "sqlite"}, clear=True):
+            janela = main_window.MainWindow()
+            self.janelas.append(janela)
+            janela.tab_dashboard._timer_inicial.stop()
+            janela._timer_atrasos.stop()
+            janela.db.cadastrar_equipamento("FIXO", "Mesa", "", "")
+            caminho.return_value = str(outro)
+            os.environ["SEAGBH_DB_ENGINE"] = "postgres"
+            with patch.object(database, "psycopg") as driver, \
+                 patch.object(dialogs_utils, "get_db_path", side_effect=AssertionError("nova resolução")):
+                janela.tab_dashboard.atualizar()
+                self._aguardar(lambda: not janela.tab_dashboard.consultando)
+                self.assertEqual(janela.tab_dashboard.card_equip["valor"].text(), "1")
+                janela._checar_atrasos_auto()
+                self._aguardar(lambda: janela._atrasos_thread is None)
+                def executar(dialogo):
+                    dialogo._fazer_backup()
+                    self._aguardar(lambda: not dialogo.em_andamento)
+                    dialogo.reject()
+                with patch.object(dialogs_utils.FazerBackupDialog, "exec", executar):
+                    janela._fazer_backup()
+                copia, = (self.raiz / "Backups").glob("*.db")
+                from contextlib import closing
+                with closing(sqlite3.connect(copia)) as conn:
+                    self.assertEqual(conn.execute(
+                        "SELECT codigo_barras FROM equipamentos").fetchall(), [("FIXO",)])
+                driver.connect.assert_not_called()
+            self.assertFalse(outro.exists())
+            carregar.assert_called_once()
+            caminho.assert_called_once()
+            self.assertFalse(janela.db.configuracao_sessao.protegido)
+
     def test_backup_protegido_usa_origem_e_catalogo_do_banco_da_janela(self):
         janela = self._janela(real=True)
         acoes = janela.menuBar().actions()[0].menu().actions()

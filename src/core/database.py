@@ -8,7 +8,7 @@ import os
 import sys
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -227,10 +227,42 @@ class _AcessoLegadoBloqueado:
 _ACESSO_LEGADO_BLOQUEADO = _AcessoLegadoBloqueado()
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _ConfiguracaoSessao:
+    """Identidade lógica e parâmetros de conexão, sem recursos de I/O.
+
+    Configuração interna confiável, não credencial de autorização nem prova
+    da identidade física de um arquivo/servidor. Não registrar ou serializar.
+    """
+    backend: str
+    caminho: str | None = None
+    protegido: bool = False
+    postgres: tuple = field(default=(), repr=False)
+
+
+def _resolver_configuracao(banco_sqlite_protegido) -> _ConfiguracaoSessao:
+    if banco_sqlite_protegido is not None:
+        # Não resolver links antes da validação de caminho da barreira.
+        return _ConfiguracaoSessao("sqlite", os.fspath(banco_sqlite_protegido), True)
+    _load_env_file()
+    backend = os.getenv("SEAGBH_DB_ENGINE", "sqlite").strip().lower()
+    if backend in ("postgresql", "postgres"):
+        return _ConfiguracaoSessao("postgres", postgres=(
+            ("host", os.getenv("SEAGBH_DB_HOST", "127.0.0.1")),
+            ("port", int(os.getenv("SEAGBH_DB_PORT", "5432"))),
+            ("dbname", os.getenv("SEAGBH_DB_NAME", "seagbh")),
+            ("user", os.getenv("SEAGBH_DB_USER", "postgres")),
+            ("password", os.getenv("SEAGBH_DB_PASSWORD", "postgres")),
+            ("connect_timeout", int(os.getenv("SEAGBH_DB_TIMEOUT", "10"))),
+        ))
+    return _ConfiguracaoSessao("sqlite", os.path.abspath(get_db_path()))
+
+
 class Database:
     """Wrapper de dados com suporte a SQLite e PostgreSQL."""
 
-    def __init__(self, *, banco_sqlite_protegido: str | Path | None = None):
+    def __init__(self, *, banco_sqlite_protegido: str | Path | None = None,
+                 _configuracao: _ConfiguracaoSessao | None = None):
         """Inicializa conexão com banco de dados.
 
         Um caminho explícito seleciona o SQLite protegido para homologação.
@@ -238,26 +270,26 @@ class Database:
         Raises:
             Exception: Se não conseguir conectar ao banco de dados
         """
-        self._sqlite_protegido = banco_sqlite_protegido is not None
+        if _configuracao is not None and (
+                type(_configuracao) is not _ConfiguracaoSessao
+                or banco_sqlite_protegido is not None):
+            raise ValueError("configuracao_sessao_invalida")
+        self._configuracao_sessao = (_resolver_configuracao(banco_sqlite_protegido)
+                                    if _configuracao is None else _configuracao)
+        self._sqlite_protegido = self._configuracao_sessao.protegido
         self.banco_backup_protegido: Path | None = None
         self._cursor_pendente = None
         self._conexao_pendente = None
         if self._sqlite_protegido:
-            self._inicializar_sqlite_protegido(banco_sqlite_protegido)
+            self._inicializar_sqlite_protegido(self._configuracao_sessao.caminho)
             return
 
         import logging
         logger = logging.getLogger(__name__)
 
-        _load_env_file()
-        
         self.conn = None
         self.cursor = None
-        self.backend = os.getenv("SEAGBH_DB_ENGINE", "sqlite").strip().lower()
-        if self.backend in ("postgresql", "postgres"):
-            self.backend = "postgres"
-        else:
-            self.backend = "sqlite"
+        self.backend = self._configuracao_sessao.backend
         
         try:
             if self.backend == "postgres":
@@ -266,18 +298,11 @@ class Database:
                         "Dependência ausente: instale 'psycopg[binary]' para usar PostgreSQL"
                     )
 
-                self.conn = psycopg.connect(
-                    host=os.getenv("SEAGBH_DB_HOST", "127.0.0.1"),
-                    port=int(os.getenv("SEAGBH_DB_PORT", "5432")),
-                    dbname=os.getenv("SEAGBH_DB_NAME", "seagbh"),
-                    user=os.getenv("SEAGBH_DB_USER", "postgres"),
-                    password=os.getenv("SEAGBH_DB_PASSWORD", "postgres"),
-                    connect_timeout=int(os.getenv("SEAGBH_DB_TIMEOUT", "10")),
-                )
+                self.conn = psycopg.connect(**dict(self._configuracao_sessao.postgres))
                 self.cursor = _CompatCursor(self.conn.cursor(), backend="postgres")
                 logger.info("Banco PostgreSQL conectado com sucesso")
             else:
-                db_path = get_db_path()
+                db_path = self._configuracao_sessao.caminho
                 lock_path = db_path + ".lock"
 
                 # Tentar adquirir lock para detectar múltiplas instâncias
@@ -320,12 +345,19 @@ class Database:
             self._criar_tabelas()
             self._atualizar_estrutura()
             self.banco_backup_protegido = sessao.banco
+            self._configuracao_sessao = replace(
+                self._configuracao_sessao, caminho=str(sessao.banco))
         except BaseException:
             try:
                 sessao.fechar()
             except BaseException as erro_fechamento:
                 raise FechamentoPendente(sessao.fechar) from erro_fechamento
             raise
+
+    @property
+    def configuracao_sessao(self) -> _ConfiguracaoSessao:
+        """Parâmetros fixados na abertura, reutilizáveis por outra thread."""
+        return self._configuracao_sessao
 
     # ── DDL ───────────────────────────────────────────────────────────────
 

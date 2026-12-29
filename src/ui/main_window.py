@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QEvent, Qt, QTimer, QThread, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QAction
 
-from core.database import Database
+from core.database import Database, _ConfiguracaoSessao
 from core.conexao_sqlite_protegida import FechamentoPendente
 from ui.consulta_database_thread import ConsultaDatabaseThread
 from ui.tab_dashboard import TabDashboard
@@ -149,6 +149,10 @@ class MainWindow(QMainWindow):
 
         self.db = self._abrir_banco()
         try:
+            configuracao = getattr(self.db, "configuracao_sessao", None)
+            if type(configuracao) is _ConfiguracaoSessao:
+                # Captura valores, não a conexão da GUI nem seu cursor.
+                self._abrir_banco = partial(Database, _configuracao=configuracao)
             self._montar_interface()
             QApplication.instance().installEventFilter(self)
             self._timer_atrasos.start(12000)

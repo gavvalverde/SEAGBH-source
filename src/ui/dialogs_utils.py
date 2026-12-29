@@ -16,6 +16,7 @@ from PyQt6.QtCore import Qt, QEvent, QTimer, pyqtSignal, pyqtSlot
 
 from core.database import Database, APP_DIR, get_db_path
 from core.backup_sqlite import criar_backup, ResultadoBackup, ErroBackup, FechamentoOrigemPendente
+from core.database import _ConfiguracaoSessao
 from ui.consulta_database_thread import ThreadComFechamentoSQLite
 
 
@@ -200,6 +201,7 @@ class FazerBackupDialog(QDialog):
         super().__init__(parent)
         self._backend = db.backend
         self._origem_protegida = getattr(db, "banco_backup_protegido", None)
+        self._origem_sessao = getattr(db, "configuracao_sessao", None)
         self._worker: _BackupThread | None = None
         self._cancelamento_solicitado = False
         self._fechar_pendente = False
@@ -263,10 +265,15 @@ class FazerBackupDialog(QDialog):
                                 "O backup PostgreSQL exige um procedimento próprio.")
             return
         try:
-            protegido = self._origem_protegida is not None
-            if protegido:
+            if type(self._origem_sessao) is _ConfiguracaoSessao:
+                protegido = self._origem_sessao.protegido
+                origem = Path(self._origem_sessao.caminho)
+                pasta = origem.parent / "Backups"
+            elif self._origem_protegida is not None:
+                protegido = True
                 origem, pasta = self._origem_protegida, self._origem_protegida.parent / "Backups"
             else:
+                protegido = False
                 origem, pasta = get_db_path(), _PASTA_BACKUPS
             worker = _BackupThread(self._backend, origem, pasta, parent=self, protegido=protegido)
         except Exception:
