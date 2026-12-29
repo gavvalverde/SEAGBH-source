@@ -59,12 +59,17 @@ class ConexaoSQLiteProtegida:
             raise RuntimeError("conexao_protegida_ja_iniciada")
         self.__concessao = adquirir_uso_operacional(backend="sqlite", banco=banco, prazo=prazo)
 
-    def _abrir(self, banco: str | Path, prazo: float) -> None:
+    def _abrir(self, banco: str | Path, prazo: float, *, somente_existente=False) -> None:
         self._reservar(banco, prazo)
-        self.__conexao = sqlite3.connect(
-            self.__concessao.banco, timeout=30.0, cached_statements=0,
-            autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL,
-        )
+        # mode=rw impede criação inclusive se o arquivo desaparecer após
+        # a reserva. Não converter falha de abertura em modo de criação.
+        alvo = self.__concessao.banco
+        opcoes = dict(timeout=30.0, cached_statements=0,
+                      autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL)
+        if somente_existente:
+            self.__conexao = sqlite3.connect(alvo.as_uri() + "?mode=rw", uri=True, **opcoes)
+        else:
+            self.__conexao = sqlite3.connect(alvo, **opcoes)
         self.__conexao.set_authorizer(_autorizar)
 
     @property
@@ -207,12 +212,18 @@ def _reservar_origem_backup(*, banco: str | Path):
 
 
 def abrir_conexao_operacional(*, banco: str | Path,
-                             prazo: float = 0) -> ConexaoSQLiteProtegida:
-    """Registra o dono antes de adquirir a concessão e abrir o banco."""
+                             prazo: float = 0,
+                             somente_existente: bool = False) -> ConexaoSQLiteProtegida:
+    """Registra o dono antes da concessão; modo existente nunca cria o banco."""
+    if type(somente_existente) is not bool:
+        raise ValueError("modo_abertura_sqlite_invalido")
     sessao = ConexaoSQLiteProtegida(_emissao=_EMISSAO)
     try:
         _registrar(sessao)
-        sessao._abrir(banco, prazo)
+        if somente_existente:
+            sessao._abrir(banco, prazo, somente_existente=True)
+        else:
+            sessao._abrir(banco, prazo)
         return sessao
     except BaseException:
         # Uma abertura incompleta segue a mesma ordem de fechamento. Se o

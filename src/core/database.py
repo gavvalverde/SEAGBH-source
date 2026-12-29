@@ -238,12 +238,14 @@ class _ConfiguracaoSessao:
     caminho: str | None = None
     protegido: bool = False
     postgres: tuple = field(default=(), repr=False)
+    somente_existente: bool = False
 
 
-def _resolver_configuracao(banco_sqlite_protegido) -> _ConfiguracaoSessao:
+def _resolver_configuracao(banco_sqlite_protegido, *, somente_existente=False) -> _ConfiguracaoSessao:
     if banco_sqlite_protegido is not None:
         # Não resolver links antes da validação de caminho da barreira.
-        return _ConfiguracaoSessao("sqlite", os.fspath(banco_sqlite_protegido), True)
+        return _ConfiguracaoSessao("sqlite", os.fspath(banco_sqlite_protegido), True,
+                                   somente_existente=somente_existente)
     _load_env_file()
     backend = os.getenv("SEAGBH_DB_ENGINE", "sqlite").strip().lower()
     if backend in ("postgresql", "postgres"):
@@ -262,7 +264,8 @@ class Database:
     """Wrapper de dados com suporte a SQLite e PostgreSQL."""
 
     def __init__(self, *, banco_sqlite_protegido: str | Path | None = None,
-                 _configuracao: _ConfiguracaoSessao | None = None):
+                 _configuracao: _ConfiguracaoSessao | None = None,
+                 sqlite_somente_existente: bool = False):
         """Inicializa conexão com banco de dados.
 
         Um caminho explícito seleciona o SQLite protegido para homologação.
@@ -270,12 +273,17 @@ class Database:
         Raises:
             Exception: Se não conseguir conectar ao banco de dados
         """
+        if type(sqlite_somente_existente) is not bool or (
+                sqlite_somente_existente and banco_sqlite_protegido is None):
+            raise ValueError("modo_abertura_sqlite_invalido")
         if _configuracao is not None and (
                 type(_configuracao) is not _ConfiguracaoSessao
                 or banco_sqlite_protegido is not None):
             raise ValueError("configuracao_sessao_invalida")
-        self._configuracao_sessao = (_resolver_configuracao(banco_sqlite_protegido)
-                                    if _configuracao is None else _configuracao)
+        self._configuracao_sessao = (
+            _resolver_configuracao(banco_sqlite_protegido,
+                                   somente_existente=sqlite_somente_existente)
+            if _configuracao is None else _configuracao)
         self._sqlite_protegido = self._configuracao_sessao.protegido
         self.banco_backup_protegido: Path | None = None
         self._cursor_pendente = None
@@ -331,7 +339,8 @@ class Database:
     def _inicializar_sqlite_protegido(self, banco: str | Path) -> None:
         from .conexao_sqlite_protegida import abrir_conexao_operacional
 
-        sessao = abrir_conexao_operacional(banco=banco)
+        opcoes = {"somente_existente": True} if self._configuracao_sessao.somente_existente else {}
+        sessao = abrir_conexao_operacional(banco=banco, **opcoes)
         try:
             self.backend = "sqlite"
             self.conn = self.cursor = _AcessoSQLiteProtegido(sessao)

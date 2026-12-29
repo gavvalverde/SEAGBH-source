@@ -157,6 +157,78 @@ class DatabaseSQLiteProtegidoTests(unittest.TestCase):
             carregar.assert_not_called()
             conectar.assert_not_called()
 
+
+    def test_piloto_existente_recusa_ausencia_sem_criar_e_libera_concessao(self):
+        antes = protegido._SESSOES_ABERTAS.copy()
+        with patch.object(database, "_load_env_file") as carregar, \
+             patch.object(database, "get_db_path") as caminho, \
+             patch.object(database.Database, "_criar_tabelas") as ddl:
+            with self.assertRaises(sqlite3.OperationalError):
+                database.Database(banco_sqlite_protegido=self.banco,
+                                  sqlite_somente_existente=True)
+            carregar.assert_not_called()
+            caminho.assert_not_called()
+            ddl.assert_not_called()
+        self.assertFalse(self.banco.exists())
+        self.assertEqual(protegido._SESSOES_ABERTAS, antes)
+        self.assertEqual(self.sondar(), "livre")
+
+    def test_piloto_existente_modo_rw_escapa_uri_e_propaga_a_fabrica(self):
+        self.banco = self.banco.with_name("sintetico #%.db")
+        principal = self.abrir()
+        principal.cadastrar_equipamento("FIXO", "Mesa", "", "")
+        principal.fechar()
+        real = self.conectar
+        def verificar(uri, **kwargs):
+            self.assertEqual(uri, self.banco.as_uri() + "?mode=rw")
+            self.assertTrue(kwargs["uri"])
+            return real(uri, **kwargs)
+        with patch.object(sqlite3, "connect", side_effect=verificar) as conectar:
+            db = database.Database(banco_sqlite_protegido=self.banco,
+                                   sqlite_somente_existente=True)
+            try:
+                config = db.configuracao_sessao
+                self.assertTrue(config.somente_existente)
+                worker = database.Database(_configuracao=config)
+                try:
+                    worker.cursor.execute("SELECT codigo_barras FROM equipamentos")
+                    self.assertEqual(worker.cursor.fetchall(), [("FIXO",)])
+                finally:
+                    worker.fechar()
+            finally:
+                db.fechar()
+            self.assertEqual(conectar.call_count, 2)
+        self.assertEqual(self.sondar(), "livre")
+        self.banco.unlink()
+        with self.assertRaises(sqlite3.OperationalError):
+            database.Database(_configuracao=config)
+        self.assertFalse(self.banco.exists())
+        self.assertEqual(self.sondar(), "livre")
+
+    def test_piloto_existente_recusa_manutencao_sem_fallback(self):
+        with adquirir_manutencao(backend="sqlite", banco=self.banco), \
+             patch.object(sqlite3, "connect") as conectar:
+            from src.core.barreira_sqlite import ErroBarreira
+            with self.assertRaises(ErroBarreira):
+                database.Database(banco_sqlite_protegido=self.banco,
+                                  sqlite_somente_existente=True)
+            conectar.assert_not_called()
+        self.assertFalse(self.banco.exists())
+
+    def test_modo_existente_invalido_recusado_antes_de_io(self):
+        with patch.object(database, "_load_env_file") as carregar, \
+             patch.object(protegido, "adquirir_uso_operacional") as reservar, \
+             patch.object(sqlite3, "connect") as conectar:
+            for kwargs in ({"sqlite_somente_existente": True},
+                           {"banco_sqlite_protegido": self.banco, "sqlite_somente_existente": 1}):
+                with self.subTest(kwargs=tuple(kwargs)), self.assertRaises(ValueError):
+                    database.Database(**kwargs)
+            with self.assertRaises(ValueError):
+                protegido.abrir_conexao_operacional(banco=self.banco, somente_existente=1)
+            carregar.assert_not_called()
+            reservar.assert_not_called()
+            conectar.assert_not_called()
+
     def sondar(self, acao="manutencao"):
         resultado = subprocess.run(
             [sys.executable, "-B", "-W", "error::ResourceWarning", "-c",
