@@ -97,6 +97,157 @@ class BackupSQLite(unittest.TestCase):
                 pass
         self.assertEqual(contexto.exception.codigo, "ocupado")
 
+
+    def _artefato_semantico(self, nome, *, ddl=None, dados=""):
+        caminho = self.raiz / (nome + ".db")
+        if ddl is None:
+            ddl = (DDL.split("CREATE TABLE futuro")[0]
+                   .replace("local_evento TEXT,", "local_evento TEXT NOT NULL,")
+                   .replace("REFERENCES eventos(id),", "REFERENCES eventos(id) ON DELETE CASCADE,")
+                   .replace("equipamento_id INTEGER NOT NULL REFERENCES equipamentos(id),\n data_movimentacao",
+                            "equipamento_id INTEGER NOT NULL REFERENCES equipamentos(id) ON DELETE CASCADE,\n data_movimentacao"))
+        with closing(sqlite3.connect(caminho)) as conn:
+            conn.executescript(ddl)
+            conn.executescript("""
+                INSERT INTO equipamentos VALUES(1,'EQ','Sintetico',NULL,NULL,'01/01/2000');
+                INSERT INTO eventos VALUES(1,'Evento','Sala','Equipe','01/01/2000','02/01/2000','Agendado','');
+            """ + dados)
+            conn.commit()
+        return caminho
+
+    def _validar_semantica(self, caminho, **kwargs):
+        return servico.validar_backup(backend="sqlite", caminho=caminho,
+                                     diagnosticar_semantica=True, **kwargs)
+
+    def test_semantica_opt_in_reconhece_snapshot_sem_modificar(self):
+        caminho = self._artefato_semantico("reconhecido", dados="""
+            INSERT INTO movimentacoes VALUES(1,1,1,'01/01/2000','saida');
+            INSERT INTO movimentacoes VALUES(2,1,1,'02/01/2000','retorno');
+            UPDATE eventos SET status='Concluído';
+            INSERT INTO manutencao VALUES(1,1,'03/01/2000','Oficina','Em manutenção');
+        """)
+        antes = sha(caminho)
+        basica = servico.validar_backup(backend="sqlite", caminho=caminho)
+        resultado = self._validar_semantica(caminho)
+        diag = resultado.diagnostico_semantico
+        self.assertIsNone(basica.diagnostico_semantico)
+        self.assertEqual(diag.esquema.estado, servico.EstadoEsquema.ESTRUTURA_RECONHECIDA)
+        self.assertTrue(diag.negocio_avaliado)
+        self.assertEqual(diag.achados_negocio, ())
+        self.assertFalse(diag.compatibilidade_comprovada)
+        self.assertEqual(resultado.sha256, antes)
+        self.assertEqual(sha(caminho), antes)
+        self.assertFalse(any(Path(str(caminho) + s).exists() for s in ("-wal", "-shm", "-journal")))
+
+    def test_semantica_fk_ausente_e_orfao_passam_validacao_basica(self):
+        ddl = (DDL.split("CREATE TABLE futuro")[0]
+               .replace("local_evento TEXT,", "local_evento TEXT NOT NULL,")
+               .replace("REFERENCES eventos(id)", ""))
+        caminho = self._artefato_semantico("orfao", ddl=ddl, dados="""
+            INSERT INTO movimentacoes VALUES(1,999,1,'01/01/2000','saida');
+        """)
+        basica = servico.validar_backup(backend="sqlite", caminho=caminho)
+        resultado = self._validar_semantica(caminho)
+        self.assertTrue(basica.integridade_fisica)
+        self.assertTrue(basica.integridade_referencial)
+        diag = resultado.diagnostico_semantico
+        self.assertEqual(diag.esquema.estado, servico.EstadoEsquema.INCOMPATIVEL)
+        codigos = {a.codigo for a in diag.esquema.achados}
+        self.assertIn("chaves_estrangeiras_incompativeis", codigos)
+        self.assertIn("referencia_logica_invalida", codigos)
+        self.assertFalse(diag.negocio_avaliado)
+        self.assertFalse(diag.compatibilidade_comprovada)
+
+    def test_semantica_tipo_nulo_detectado_sem_reparar(self):
+        caminho = self._artefato_semantico("nulo", dados="""
+            INSERT INTO movimentacoes VALUES(1,1,1,'01/01/2000',NULL);
+        """)
+        antes = sha(caminho)
+        diag = self._validar_semantica(caminho).diagnostico_semantico
+        self.assertEqual(diag.esquema.estado, servico.EstadoEsquema.INCOMPATIVEL)
+        self.assertIn("tipo_movimentacao_invalido", {a.codigo for a in diag.esquema.achados})
+        self.assertFalse(diag.negocio_avaliado)
+        self.assertEqual(sha(caminho), antes)
+
+    def test_semantica_invariantes_de_estoque(self):
+        casos = {
+            "saida_dupla": ("INSERT INTO movimentacoes VALUES(1,1,1,'D','saida'),(2,1,1,'D','saida');",
+                           "pares_movimentacao_invalidos"),
+            "retorno_sem_saida": ("INSERT INTO movimentacoes VALUES(1,1,1,'D','retorno');",
+                                 "pares_movimentacao_invalidos"),
+            "retorno_antes_saida": ("INSERT INTO movimentacoes VALUES(1,1,1,'D','retorno'),(2,1,1,'D','saida');",
+                                  "pares_movimentacao_invalidos"),
+            "retorno_duplo": ("INSERT INTO movimentacoes VALUES(1,1,1,'D','saida'),(2,1,1,'D','retorno'),(3,1,1,'D','retorno');",
+                             "pares_movimentacao_invalidos"),
+            "concluido_pendente": ("INSERT INTO movimentacoes VALUES(1,1,1,'D','saida'); UPDATE eventos SET status='Concluído';",
+                                  "pares_movimentacao_invalidos"),
+            "estado_desconhecido": ("INSERT INTO movimentacoes VALUES(1,1,1,'D','saida'); UPDATE eventos SET status='Desconhecido';",
+                                   "pares_movimentacao_invalidos"),
+            "duas_saidas": ("INSERT INTO eventos SELECT 2,nome_evento,local_evento,responsavel,data_inicio,data_fim,status,notas FROM eventos; "
+                           "INSERT INTO movimentacoes VALUES(1,1,1,'D','saida'),(2,2,1,'D','saida');",
+                           "ocupacao_simultanea"),
+            "manutencao_e_saida": ("INSERT INTO movimentacoes VALUES(1,1,1,'D','saida'); "
+                                  "INSERT INTO manutencao VALUES(1,1,'D','Oficina','Em manutenção');",
+                                  "ocupacao_simultanea"),
+            "duas_manutencoes": ("INSERT INTO manutencao VALUES(1,1,'D','Oficina','Em manutenção'),(2,1,'D','Outra','Em manutenção');",
+                                 "ocupacao_simultanea"),
+        }
+        for nome, (dados, codigo) in casos.items():
+            with self.subTest(nome=nome):
+                caminho = self._artefato_semantico(nome, dados=dados)
+                antes = sha(caminho)
+                resultado = self._validar_semantica(caminho)
+                diag = resultado.diagnostico_semantico
+                self.assertTrue(resultado.integridade_fisica)
+                self.assertTrue(resultado.integridade_referencial)
+                self.assertEqual(diag.esquema.estado, servico.EstadoEsquema.ESTRUTURA_RECONHECIDA)
+                self.assertTrue(diag.negocio_avaliado)
+                self.assertIn(codigo, diag.achados_negocio)
+                self.assertFalse(diag.compatibilidade_comprovada)
+                self.assertEqual(sha(caminho), antes)
+
+    def test_semantica_objeto_extra_nao_prova_compatibilidade(self):
+        caminho = self._artefato_semantico("extra", dados="CREATE TABLE extra(id INTEGER);")
+        diag = self._validar_semantica(caminho).diagnostico_semantico
+        self.assertEqual(diag.esquema.estado, servico.EstadoEsquema.NAO_COMPROVADO)
+        self.assertFalse(diag.negocio_avaliado)
+        self.assertFalse(diag.compatibilidade_comprovada)
+        self.assertEqual(diag.achados_negocio, ())
+
+    def test_semantica_cancelamento_durante_diagnostico(self):
+        caminho = self._artefato_semantico("cancelado")
+        antes = sha(caminho)
+        cancelar = False
+        real = servico.diagnosticar_esquema
+        def diagnosticar(conn):
+            nonlocal cancelar
+            self.assertTrue(conn.in_transaction)
+            self.assertEqual(conn.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(conn.execute("PRAGMA trusted_schema").fetchone(), (0,))
+            resultado = real(conn)
+            cancelar = True
+            return resultado
+        with patch.object(servico, "diagnosticar_esquema", side_effect=diagnosticar):
+            self.assert_erro("cancelado", lambda: self._validar_semantica(caminho, cancelar=lambda: cancelar))
+        self.assertEqual(sha(caminho), antes)
+
+    def test_semantica_falha_de_diagnostico_normalizada(self):
+        caminho = self._artefato_semantico("erro")
+        with patch.object(servico, "diagnosticar_esquema", side_effect=servico.ErroDiagnosticoEsquema("conteudo_sintetico")):
+            erro = self.assert_erro("diagnostico_semantico_falhou", lambda: self._validar_semantica(caminho))
+        self.assertNotIn("conteudo_sintetico", str(erro))
+
+    def test_semantica_argumento_explicito_e_backup_resgate_preservado(self):
+        with patch.object(servico, "_abrir_leitura") as abrir:
+            self.assert_erro("modo_semantico_invalido", lambda: servico.validar_backup(
+                backend="sqlite", caminho=self.origem, diagnosticar_semantica=1))
+        abrir.assert_not_called()
+        resultado = self.criar(manter=None)
+        self.assertIsNone(resultado.validacao.diagnostico_semantico)
+        diag = self._validar_semantica(resultado.caminho).diagnostico_semantico
+        self.assertFalse(diag.compatibilidade_comprovada)
+        self.assertTrue(resultado.caminho.is_file())
+
     def test_backup_preserva_conteudo_tabelas_indices_views_triggers(self):
         antes = sha(self.origem)
         resultado = self.criar()
@@ -832,6 +983,7 @@ sys.meta_path.insert(0, Bloquear())
 import src.core.backup_sqlite
 resultado = src.core.backup_sqlite.criar_backup(backend='sqlite', origem=sys.argv[1], pasta=sys.argv[2])
 src.core.backup_sqlite.validar_backup(backend='sqlite', caminho=resultado.caminho)
+src.core.backup_sqlite.validar_backup(backend='sqlite', caminho=resultado.caminho, diagnosticar_semantica=True)
 src.core.backup_sqlite.aplicar_retencao(backend='sqlite', pasta=sys.argv[2])
 """
         resultado = subprocess.run([sys.executable, "-B", "-c", programa,
