@@ -481,6 +481,102 @@ class _GravacaoHistoricoWorker(QThread):
             self.erro = ErroHistorico("falha_armazenamento")
 
 
+class _VerificacaoPublicacaoWorker(QThread):
+    """Apenas leitura e verificação local; nunca acessa widgets ou Firebase."""
+
+    def __init__(self, arquivo: str, dados: dict | None, pai):
+        super().__init__(pai)
+        self._arquivo = arquivo
+        self._dados = dict(dados) if dados is not None else None
+        self.sha = None
+        self.erro = "hash"
+
+    def run(self):
+        try:
+            sha = validar_sha256(_calcular_sha256_arquivo(self._arquivo))
+        except Exception:
+            return
+        if self._dados is None:
+            self.sha = sha
+            self.erro = None
+            return
+        if sha != self._dados["sha256"]:
+            return
+        self.erro = "liberacao"
+        try:
+            # SEG-01A: inspeção e referência independente permanecem obrigatórias.
+            if __package__:
+                from .distribuicao.fluxo import conferir_publicacao
+            else:
+                from distribuicao.fluxo import conferir_publicacao
+            registro = conferir_publicacao(
+                Path(self._arquivo), self._dados["version"],
+                self._dados["url"], self._dados["sha256"],
+            )
+            if registro.executavel_sha256 != sha:
+                return
+        except Exception:
+            return
+        self.sha = sha
+        self.erro = None
+
+
+class _DialogoPublicacao(QDialog):
+    """Mantém o worker vivo até seu encerramento, inclusive em tentativa de fechar."""
+
+    def __init__(self, pai):
+        super().__init__(pai)
+        self._worker = None
+        self._concluir = None
+
+    def iniciar_verificacao(self, arquivo, dados, concluir):
+        if self._worker is not None:
+            return
+        _exigir_sessao_admin()
+        self._concluir = concluir
+        self._worker = _VerificacaoPublicacaoWorker(arquivo, dados, self)
+        self._worker.finished.connect(self._concluir_verificacao)
+        self.setEnabled(False)
+        self.setCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self._worker.start()
+        except RuntimeError:
+            self._concluir_verificacao()
+
+    def _concluir_verificacao(self):
+        worker = self._worker
+        if worker is None:
+            return
+        if not worker.wait(0):
+            QTimer.singleShot(10, self._concluir_verificacao)
+            return
+        concluir = self._concluir
+        self._worker = self._concluir = None
+        self.setEnabled(True)
+        self.unsetCursor()
+        sha, erro = worker.sha, worker.erro
+        worker.deleteLater()
+        concluir(sha, erro)
+
+    def done(self, resultado):
+        if self._worker is None:
+            super().done(resultado)
+
+    def reject(self):
+        if self._worker is None:
+            super().reject()
+
+    def accept(self):
+        if self._worker is None:
+            super().accept()
+
+    def closeEvent(self, event):
+        if self._worker is not None:
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+
 class GerenciamentoClientes(QWidget):
     def __init__(self, *, historico: HistoricoLicencas | None = None):
         _exigir_sessao_admin()
@@ -495,6 +591,7 @@ class GerenciamentoClientes(QWidget):
         self._apos_gravacao: Callable[[], None] | None = None
         self._dialogo_gravacao: QDialog | None = None
         self._fechar_apos_worker = False
+        self._dialogo_publicacao = None
         self._build_ui()
         self._carregar_firebase_dados()
         self._carregar_tabela()
@@ -529,6 +626,9 @@ class GerenciamentoClientes(QWidget):
             self._avisar_sessao_encerrada()
 
     def closeEvent(self, event):
+        if self._dialogo_publicacao is not None:
+            event.ignore()
+            return
         if self._renovacao is not None or self._gravacao is not None:
             self._fechar_apos_worker = True
             event.ignore()
@@ -1557,7 +1657,9 @@ class GerenciamentoClientes(QWidget):
     @_acao_administrativa
     def _on_publicar_atualizacao(self):
         """Publica metadados de nova versão no Firebase /updates/latest."""
-        dlg = QDialog(self)
+        if self._dialogo_publicacao is not None:
+            return
+        dlg = _DialogoPublicacao(self)
         dlg.setWindowTitle("Publicar Atualização")
         dlg.setFixedSize(520, 400)
         dlg.setStyleSheet("""
@@ -1636,8 +1738,10 @@ class GerenciamentoClientes(QWidget):
         arquivo_homologado = None
 
         def _calcular_sha():
-            """Abre diálogo para selecionar arquivo .exe e calcula SHA256."""
+            """Seleciona arquivo na GUI, calcula SHA-256 fora dela."""
             nonlocal arquivo_homologado
+            if dlg._worker is not None:
+                return
             arquivo_homologado = None
             edit_sha256.clear()
             arquivo, _ = QFileDialog.getOpenFileName(
@@ -1646,97 +1750,105 @@ class GerenciamentoClientes(QWidget):
                 "",
                 "Executáveis (*.exe);;Todos os arquivos (*.*)"
             )
-            if arquivo:
-                try:
-                    sha256 = validar_sha256(_calcular_sha256_arquivo(arquivo))
-                except ErroAtualizacao:
-                    sha256 = ""
-                if sha256:
+
+            def _resultado(sha, erro):
+                nonlocal arquivo_homologado
+                if erro is None and sha:
                     arquivo_homologado = arquivo
-                    edit_sha256.setText(sha256)
-                    info_label.setText(f"SHA256 calculado: {sha256[:32]}...")
+                    edit_sha256.setText(sha)
+                    info_label.setText(f"SHA256 calculado: {sha[:32]}...")
                     info_label.setStyleSheet("color: #86EFAC; background: transparent;")
                 else:
                     info_label.setText("Erro ao calcular SHA256.")
                     info_label.setStyleSheet("color: #F87171; background: transparent;")
+
+            if arquivo:
+                info_label.setText("Calculando SHA-256...")
+                dlg.iniciar_verificacao(
+                    arquivo, None, lambda sha, erro: self._executar_acao_autorizada(
+                        lambda: _resultado(sha, erro), dialogo=dlg))
             else:
                 info_label.setText("Nenhum arquivo selecionado.")
                 info_label.setStyleSheet("color: #FCD34D; background: transparent;")
 
         def _publicar():
-            nonlocal arquivo_homologado
+            if dlg._worker is not None:
+                return
             versao = edit_versao.text().strip()
             url = edit_url.text().strip()
             changelog = edit_changelog.toPlainText().strip()
             sha256 = edit_sha256.text().strip()
+            obrigatoria = chk_obrigatoria.isChecked()
 
-            if not versao or not url or not sha256:
+            if not versao or not url or not sha256 or arquivo_homologado is None:
                 info_label.setText("Versão, URL e SHA256 são obrigatórios.")
-                info_label.setStyleSheet("color: #F87171; background: transparent;")
-                return
-
-            try:
-                sha_atual = validar_sha256(_calcular_sha256_arquivo(arquivo_homologado)) if arquivo_homologado else None
-            except ErroAtualizacao:
-                sha_atual = None
-            if sha_atual != sha256:
-                arquivo_homologado = None
-                edit_sha256.clear()
-                info_label.setText("O arquivo selecionado mudou ou não está disponível. Calcule o SHA-256 novamente.")
                 info_label.setStyleSheet("color: #F87171; background: transparent;")
                 return
 
             dados = {
                 "version": versao,
                 "url": url,
-                "sha256": sha256.lower(),  # Armazenar em minúsculas
+                "sha256": sha256.lower(),
                 "changelog": changelog or "Melhorias e correções.",
                 "data": datetime.now().strftime("%d/%m/%Y"),
-                "obrigatoria": chk_obrigatoria.isChecked(),
+                "obrigatoria": obrigatoria,
             }
-
             try:
                 dados = validar_manifesto(dados)
             except ErroAtualizacao:
                 info_label.setText("Versão, URL HTTPS e SHA-256 válido são obrigatórios.")
                 info_label.setStyleSheet("color: #F87171; background: transparent;")
                 return
-            # SEG-01A: nenhum envio sem inspeção e referência independente.
-            try:
-                if __package__:
-                    from .distribuicao.fluxo import conferir_publicacao
-                else:
-                    from distribuicao.fluxo import conferir_publicacao
-                registro = conferir_publicacao(
-                    Path(arquivo_homologado), dados["version"], dados["url"], dados["sha256"]
-                )
-                if registro.executavel_sha256 != dados["sha256"]:
-                    raise ValueError("resultado_divergente")
-            except Exception:
-                arquivo_homologado = None
-                edit_sha256.clear()
-                info_label.setText("Publicação bloqueada. Verifique a aprovação e a integridade do executável.")
-                info_label.setStyleSheet("color: #F87171; background: transparent;")
-                return
-            ok = _firebase_put("updates/latest", dados)
-            if ok:
-                dlg.accept()
-                _mostrar_toast(
-                    self,
-                    titulo="Atualização Publicada",
-                    corpo=(
-                        f"Versão {versao} publicada com sucesso.\n"
-                        f"Arquivo validado com SHA256."
-                    ),
-                    cor_borda="#A78BFA",
-                )
-            else:
-                info_label.setText("Falha ao enviar para o Firebase.")
-                info_label.setStyleSheet("color: #F87171; background: transparent;")
 
-        btn_calc_sha256.clicked.connect(_calcular_sha)
+            arquivo = arquivo_homologado
+
+            def _resultado(sha, erro):
+                nonlocal arquivo_homologado
+                # Nenhuma publicação após falha, mudança do formulário ou perda
+                # de sessão enquanto o worker conferia o artefato.
+                if (erro is not None or sha != dados["sha256"]
+                        or arquivo_homologado != arquivo
+                        or (edit_versao.text().strip(), edit_url.text().strip(),
+                            edit_changelog.toPlainText().strip(), edit_sha256.text().strip(),
+                            chk_obrigatoria.isChecked())
+                        != (versao, url, changelog, sha256, obrigatoria)):
+                    arquivo_homologado = None
+                    edit_sha256.clear()
+                    msg = ("Publicação bloqueada. Verifique a aprovação e a integridade do executável."
+                           if erro == "liberacao" else
+                           "O arquivo selecionado ou o formulário mudou. Calcule o SHA-256 novamente.")
+                    info_label.setText(msg)
+                    info_label.setStyleSheet("color: #F87171; background: transparent;")
+                    return
+                _exigir_sessao_admin()
+                ok = _firebase_put("updates/latest", dados)
+                if ok:
+                    dlg.accept()
+                    _mostrar_toast(
+                        self,
+                        titulo="Atualização Publicada",
+                        corpo=(
+                            f"Versão {versao} publicada com sucesso.\n"
+                            f"Arquivo validado com SHA256."
+                        ),
+                        cor_borda="#A78BFA",
+                    )
+                else:
+                    info_label.setText("Falha ao enviar para o Firebase.")
+                    info_label.setStyleSheet("color: #F87171; background: transparent;")
+
+            info_label.setText("Verificando integridade e aprovação do executável...")
+            dlg.iniciar_verificacao(
+                arquivo, dados, lambda sha, erro: self._executar_acao_autorizada(
+                    lambda: _resultado(sha, erro), dialogo=dlg))
+
+        btn_calc_sha256.clicked.connect(lambda: self._executar_acao_autorizada(_calcular_sha, dialogo=dlg))
         btn_pub.clicked.connect(lambda: self._executar_acao_autorizada(_publicar, dialogo=dlg))
-        dlg.exec()
+        self._dialogo_publicacao = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._dialogo_publicacao = None
 
 
 # ══════════════════════════════════════════════════════════════════════════════
