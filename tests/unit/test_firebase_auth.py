@@ -455,6 +455,13 @@ class FirebaseAuthQtTests(unittest.TestCase):
             QTest.qWait(10)
         self.fail("O worker do histórico não concluiu")
 
+    def _aguardar_publicacao(self, dlg):
+        for _ in range(600):
+            if dlg._worker is None:
+                return
+            QTest.qWait(10)
+        self.fail("O worker de publicação não concluiu")
+
     def test_publicacao_qt_descarta_hash_ao_reselecionar_falhar_ou_mudar_arquivo(self):
         from hashlib import sha256
         from tools.distribuicao import fluxo
@@ -480,28 +487,38 @@ class FirebaseAuthQtTests(unittest.TestCase):
             botoes = {botao.text(): botao for botao in dlg.findChildren(QPushButton)}
             calcular, publicar = botoes["Calcular"], botoes["Publicar no Firebase"]
             calcular.click()
+            self._aguardar_publicacao(dlg)
             self.assertEqual(edit_sha.text(), dig_a)
             calcular.click()
+            self._aguardar_publicacao(dlg)
             self.assertEqual(edit_sha.text(), dig_b)
             calcular.click()
+            self._aguardar_publicacao(dlg)
             self.assertEqual(edit_sha.text(), "")
             publicar.click()
+            self._aguardar_publicacao(dlg)
             envio.assert_not_called()
             calcular.click()
+            self._aguardar_publicacao(dlg)
             self.assertEqual(edit_sha.text(), dig_a)
             calcular.click()
+            self._aguardar_publicacao(dlg)
             self.assertEqual(edit_sha.text(), "")
             calcular.click()
+            self._aguardar_publicacao(dlg)
             self.assertEqual(edit_sha.text(), dig_b)
             # Arquivo inalterado e hash válido não bastam sem liberação SEG-01A.
             publicar.click()
+            self._aguardar_publicacao(dlg)
             barreira.assert_called_once_with(segundo, "999.0.0", "https://example.invalid/arquivo", dig_b)
             envio.assert_not_called()
             self.assertEqual(edit_sha.text(), "")
             calcular.click()
+            self._aguardar_publicacao(dlg)
             self.assertEqual(edit_sha.text(), dig_b)
             segundo.write_bytes(b"fixture C")
             publicar.click()
+            self._aguardar_publicacao(dlg)
             self.assertEqual(edit_sha.text(), "")
             envio.assert_not_called()
             return 0
@@ -509,6 +526,120 @@ class FirebaseAuthQtTests(unittest.TestCase):
         with (patch.object(self.ui.QDialog, "exec", new=interagir),
               patch.object(self.ui.QFileDialog, "getOpenFileName", side_effect=selecoes),
               patch.object(self.ui, "_firebase_put") as envio):
+            janela._on_publicar_atualizacao()
+        self.transporte_database.assert_not_called()
+
+    def test_publicacao_qt_worker_verifica_fora_da_gui_e_bloqueia_fechamento(self):
+        from hashlib import sha256
+        from tools.distribuicao import fluxo
+
+        janela = self._janela_autenticada()
+        arquivo = Path(self.enterContext(tempfile.TemporaryDirectory())) / "fixture.bin"
+        arquivo.write_bytes(b"fixture")
+        digest = sha256(b"fixture").hexdigest()
+        inicio, liberar = Event(), Event()
+        gui = get_ident()
+        threads = []
+        real_hash = self.ui._calcular_sha256_arquivo
+
+        def verificar(caminho, versao, url, sha):
+            threads.append(get_ident())
+            inicio.set()
+            if not liberar.wait(5):
+                raise RuntimeError("timeout fixture")
+            return Mock(executavel_sha256=sha)
+
+        def calcular(caminho):
+            threads.append(get_ident())
+            return real_hash(caminho)
+
+        def interagir(dlg):
+            edit_version, edit_url, edit_sha = dlg.findChildren(QLineEdit)
+            edit_version.setText("999.0.0")
+            edit_url.setText("https://example.invalid/arquivo")
+            botoes = {b.text(): b for b in dlg.findChildren(QPushButton)}
+            botoes["Calcular"].click()
+            self._aguardar_publicacao(dlg)
+            self.assertEqual(edit_sha.text(), digest)
+            botoes["Publicar no Firebase"].click()
+            try:
+                for _ in range(300):
+                    if inicio.is_set():
+                        break
+                    QTest.qWait(10)
+                self.assertTrue(inicio.is_set())
+                self.assertFalse(dlg.isEnabled())
+                self.assertIsNotNone(dlg._worker)
+                rejeitado = Mock()
+                dlg.rejected.connect(rejeitado)
+                dlg.reject()
+                rejeitado.assert_not_called()
+                self.assertFalse(janela.close())
+                envio.assert_not_called()
+                # Qt continua processando eventos durante a verificação.
+                QTest.qWait(20)
+                self.assertIsNotNone(dlg._worker)
+            finally:
+                liberar.set()
+                self._aguardar_publicacao(dlg)
+            envio.assert_called_once()
+            self.assertEqual(envio.call_args.args[0], "updates/latest")
+            self.assertEqual(envio.call_args.args[1]["sha256"], digest)
+            self.assertEqual(len(threads), 3)
+            self.assertTrue(all(t != gui for t in threads))
+            return 0
+
+        with (patch.object(self.ui.QDialog, "exec", new=interagir),
+              patch.object(self.ui.QFileDialog, "getOpenFileName", return_value=(str(arquivo), "")),
+              patch.object(self.ui, "_calcular_sha256_arquivo", side_effect=calcular),
+              patch.object(fluxo, "conferir_publicacao", side_effect=verificar),
+              patch.object(self.ui, "_firebase_put", return_value=True) as envio,
+              patch.object(self.ui, "_mostrar_toast")):
+            janela._on_publicar_atualizacao()
+        self.transporte_database.assert_not_called()
+
+    def test_publicacao_qt_sessao_perdida_durante_verificacao_impede_envio(self):
+        from tools.distribuicao import fluxo
+
+        janela = self._janela_autenticada()
+        arquivo = Path(self.enterContext(tempfile.TemporaryDirectory())) / "fixture.bin"
+        arquivo.write_bytes(b"fixture")
+        inicio, liberar = Event(), Event()
+
+        def verificar(caminho, versao, url, sha):
+            inicio.set()
+            if not liberar.wait(5):
+                raise RuntimeError("timeout fixture")
+            return Mock(executavel_sha256=sha)
+
+        def interagir(dlg):
+            edit_version, edit_url, edit_sha = dlg.findChildren(QLineEdit)
+            edit_version.setText("999.0.0")
+            edit_url.setText("https://example.invalid/arquivo")
+            botoes = {b.text(): b for b in dlg.findChildren(QPushButton)}
+            botoes["Calcular"].click()
+            self._aguardar_publicacao(dlg)
+            self.assertTrue(edit_sha.text())
+            botoes["Publicar no Firebase"].click()
+            try:
+                for _ in range(300):
+                    if inicio.is_set():
+                        break
+                    QTest.qWait(10)
+                self.assertTrue(inicio.is_set())
+                self.auth.logout_firebase()
+            finally:
+                liberar.set()
+                self._aguardar_publicacao(dlg)
+            envio.assert_not_called()
+            aviso.assert_called_once()
+            return 0
+
+        with (patch.object(self.ui.QDialog, "exec", new=interagir),
+              patch.object(self.ui.QFileDialog, "getOpenFileName", return_value=(str(arquivo), "")),
+              patch.object(fluxo, "conferir_publicacao", side_effect=verificar),
+              patch.object(self.ui, "_firebase_put") as envio,
+              patch.object(self.ui.QMessageBox, "warning") as aviso):
             janela._on_publicar_atualizacao()
         self.transporte_database.assert_not_called()
 
