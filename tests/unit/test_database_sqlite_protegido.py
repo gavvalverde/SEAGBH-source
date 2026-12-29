@@ -179,10 +179,10 @@ class DatabaseSQLiteProtegidoTests(unittest.TestCase):
         principal.cadastrar_equipamento("FIXO", "Mesa", "", "")
         principal.fechar()
         real = self.conectar
-        def verificar(uri, **kwargs):
-            self.assertEqual(uri, self.banco.as_uri() + "?mode=rw")
+        def verificar(alvo_uri, **kwargs):
+            self.assertEqual(alvo_uri, self.banco.as_uri() + "?mode=rw")
             self.assertTrue(kwargs["uri"])
-            return real(uri, **kwargs)
+            return real(alvo_uri, **kwargs)
         with patch.object(sqlite3, "connect", side_effect=verificar) as conectar:
             db = database.Database(banco_sqlite_protegido=self.banco,
                                    sqlite_somente_existente=True)
