@@ -26,6 +26,32 @@ def digest(caminho):
         return file_digest(arquivo, "sha256").hexdigest()
 
 
+def inventario(obj, permitidos):
+    """Valida origens de arquivos; opções de runtime têm contrato separado."""
+    if not isinstance(obj, (tuple, list)):
+        return
+    if (len(obj) == 3 and all(isinstance(x, str) for x in obj)
+            and obj[2].isupper()):
+        nome, origem, tipo = obj
+        print(f"{tipo} {nome} <- {origem}", flush=True)
+        if tipo == "OPTION":
+            if (nome, origem) != ("pyi-contents-directory _internal", ""):
+                raise ValueError("opção de runtime fora do inventário")
+            return
+        if tipo not in {"DATA", "PYSOURCE", "PYMODULE", "BINARY", "EXTENSION",
+                        "PYZ", "EXECUTABLE"}:
+            raise ValueError(f"tipo de entrada não previsto: {tipo}")
+        if not origem or not Path(origem).is_absolute():
+            raise ValueError(f"origem inválida: {nome}")
+        origem_real = Path(origem).resolve(strict=True)
+        if not origem_real.is_file() or not any(
+                origem_real.is_relative_to(p.resolve()) for p in permitidos):
+            raise ValueError(f"origem fora do inventário de build: {nome}")
+        return
+    for item in obj:
+        inventario(item, permitidos)
+
+
 def main():
     if (os.name != "nt" or sys.version_info[:2] != (3, 12)
             or platform.machine().upper() != "AMD64"
@@ -105,25 +131,10 @@ def main():
             dados = ast.literal_eval(toc.read_text(encoding="utf-8"))
             print(f"TOC {variante}/{toc.name}", flush=True)
 
-            def inventario(obj):
-                if isinstance(obj, (tuple, list)):
-                    if (len(obj) == 3 and all(isinstance(x, str) for x in obj)
-                            and obj[2].isupper()):
-                        nome, origem, tipo = obj
-                        print(f"{tipo} {nome} <- {origem}", flush=True)
-                        origem_real = Path(origem).resolve(strict=True)
-                        # Apenas fontes da fixture, runtime oficial do Python,
-                        # PyInstaller da venv, System32 e intermediários do build.
-                        permitidos = (raiz / variante / "pacote", python_base,
-                                      ambiente / "Lib/site-packages/PyInstaller",
-                                      windows / "System32", build / "work")
-                        if not any(origem_real.is_relative_to(p.resolve()) for p in permitidos):
-                            raise ValueError(f"origem fora do inventário de build: {nome}")
-                    else:
-                        for item in obj:
-                            inventario(item)
-
-            inventario(dados)
+            permitidos = (raiz / variante / "pacote", python_base,
+                          ambiente / "Lib/site-packages/PyInstaller",
+                          windows / "System32", build / "work")
+            inventario(dados, permitidos)
         if digest(exe) != hashes[variante]:
             raise ValueError("artefato alterado durante inventário")
     if hashes["anterior"] == hashes["candidata"]:

@@ -404,5 +404,34 @@ class ConfiguracaoEstaticaTest(unittest.TestCase):
         self.assertEqual({re.fullmatch(formato, linha)[1] for linha in linhas}, pacotes)
 
 
+class InventarioH2BTest(unittest.TestCase):
+    def test_opcao_exata_nao_e_arquivo_e_outras_opcoes_sao_recusadas(self):
+        from tools.homologacao_k70_u1.construir_ci import inventario
+
+        inventario([("pyi-contents-directory _internal", "", "OPTION")], ())
+        for entrada in (("outra", "", "OPTION"),
+                        ("pyi-contents-directory _internal", "arquivo", "OPTION"),
+                        ("arquivo", "", "DATA")):
+            with self.subTest(entrada=entrada), self.assertRaises(ValueError):
+                inventario([entrada], ())
+
+    def test_origens_permitidas_e_externas(self):
+        from tools.homologacao_k70_u1.construir_ci import inventario
+
+        with TemporaryDirectory() as tmp:
+            raiz = Path(tmp)
+            permitida = raiz / "permitida"
+            permitida.mkdir()
+            dentro = permitida / "fixture.json"
+            fora = raiz / "externo.dll"
+            dentro.write_bytes(b"{}")
+            fora.write_bytes(b"fixture")
+            inventario([("fixture.json", str(dentro), "DATA")], (permitida,))
+            with self.assertRaisesRegex(ValueError, "origem fora"):
+                inventario([("externo.dll", str(fora), "BINARY")], (permitida,))
+            with self.assertRaisesRegex(ValueError, "tipo de entrada"):
+                inventario([("fixture.json", str(dentro), "DESCONHECIDO")], (permitida,))
+
+
 if __name__ == "__main__":
     unittest.main()
