@@ -433,5 +433,99 @@ class InventarioH2BTest(unittest.TestCase):
                 inventario([("fixture.json", str(dentro), "DESCONHECIDO")], (permitida,))
 
 
+class PosCondicaoH3Test(unittest.TestCase):
+    def setUp(self):
+        from tools.homologacao_k70_u1 import conferir_h3 as h3
+
+        self.h3 = h3
+        self.raiz = Path(self.enterContext(TemporaryDirectory())).absolute()
+        self.lab = self.raiz / ("seagbh-hml-k70-u1-" + "a" * 32)
+        self.lab.mkdir()
+        self.area = self.lab / (".seagbh-atualizacao-" + "b" * 32)
+        self.area.mkdir()
+        self.anterior = sha256(b"anterior inerte").hexdigest()
+        self.candidata = sha256(b"candidata inerte").hexdigest()
+        for caminho in (self.lab / h3.NOME, self.lab / "candidato.bin"):
+            caminho.write_bytes(b"candidata inerte")
+        for caminho in (self.area / "worker.exe", self.area / "anterior.exe"):
+            caminho.write_bytes(b"anterior inerte")
+        self.gravar(self.lab / "laboratorio.json", {
+            "produto": h3.PRODUTO, "anterior": self.anterior, "candidata": self.candidata})
+        self.gravar(self.area / "pedido.json", {
+            "nome": h3.NOME, "anterior": self.anterior, "esperado": self.candidata})
+        for pid, (evento, (variante, versao)) in enumerate(h3.EVENTOS.items(), 100):
+            self.gravar(self.lab / f"{evento}-{pid}.json", {
+                "produto": h3.PRODUTO, "variante": variante, "versao": versao,
+                "evento": evento, "pid": pid, "ppid": pid + 1000,
+                "extracao": f"_MEI{pid}"})
+
+    def gravar(self, caminho, dados):
+        caminho.write_text(json.dumps(dados), encoding="utf-8")
+
+    def conferir(self):
+        return self.h3.conferir(self.lab, self.anterior, self.candidata)
+
+    def test_pos_condicao_nominal_sem_executar_binarios(self):
+        with patch("subprocess.Popen") as lancar:
+            resultado = self.conferir()
+        lancar.assert_not_called()
+        self.assertEqual(resultado["estado"], "pos_condicao_nominal_conferida")
+        self.assertEqual((resultado["eventos"], resultado["binarios"]), (4, 4))
+
+    def test_recusa_hashes_nao_aprovados_e_backup_adulterado(self):
+        with self.assertRaises(ValueError):
+            self.h3.conferir(self.lab, self.candidata, self.candidata)
+        with self.assertRaises(ValueError):
+            self.h3.conferir(self.lab, "0" * 64, self.candidata)
+        (self.area / "anterior.exe").write_bytes(b"adulterado")
+        with self.assertRaises(ValueError):
+            self.conferir()
+
+    def test_recusa_residuos_de_falha_e_trava(self):
+        for extra in (self.area / "resultado.json", self.area / "candidato.exe",
+                      self.lab / ".seagbh-atualizacao.lock"):
+            extra.write_bytes(b"inerte")
+            with self.subTest(extra=extra.name), self.assertRaises(ValueError):
+                self.conferir()
+            extra.unlink()
+
+    def test_recusa_evento_ausente_extra_e_extracao_reutilizada(self):
+        registro = self.lab / "reiniciou-103.json"
+        bruto = registro.read_bytes()
+        registro.unlink()
+        with self.assertRaises(ValueError):
+            self.conferir()
+        registro.write_bytes(bruto)
+        extra = self.lab / "reiniciou-999.json"
+        extra.write_bytes(bruto)
+        with self.assertRaises(ValueError):
+            self.conferir()
+        extra.unlink()
+        dados = json.loads(bruto)
+        dados["extracao"] = "_MEI102"
+        self.gravar(registro, dados)
+        with self.assertRaises(ValueError):
+            self.conferir()
+
+    def test_recusa_pedido_divergente_e_json_duplicado(self):
+        pedido = self.area / "pedido.json"
+        bruto = pedido.read_bytes()
+        dados = json.loads(bruto)
+        dados["nome"] = "outro.exe"
+        self.gravar(pedido, dados)
+        with self.assertRaises(ValueError):
+            self.conferir()
+        pedido.write_bytes(bruto[:-1] + b', "nome": "outro.exe"}')
+        with self.assertRaises(ValueError):
+            self.conferir()
+
+    def test_recusa_hardlink_no_backup(self):
+        backup = self.area / "anterior.exe"
+        backup.unlink()
+        os.link(self.area / "worker.exe", backup)
+        with self.assertRaises(ValueError):
+            self.conferir()
+
+
 if __name__ == "__main__":
     unittest.main()
