@@ -8,17 +8,16 @@ python tools/migrar_sqlite_para_postgres.py --sqlite-path .\\src\\seaghb.db
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import os
-import sqlite3
+from pathlib import Path
 import sys
 from typing import Iterable
 
-try:
-    import psycopg  # type: ignore
-except ImportError as exc:  # pragma: no cover - execução direta
-    raise SystemExit(
-        "Dependência ausente: instale 'psycopg[binary]' no ambiente atual."
-    ) from exc
+# Invocação direta pela raiz, sem importar Database ou iniciar a aplicação.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.core.conexao_sqlite_protegida import abrir_conexao_operacional
 
 
 TABLES = [
@@ -70,11 +69,6 @@ def _load_env_file() -> None:
             value = value.strip().strip('"').strip("'")
             if key and key not in os.environ:
                 os.environ[key] = value
-
-
-def _default_sqlite_path() -> str:
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(root, "src", "seaghb.db")
 
 
 def _ensure_schema(pg_cur) -> None:
@@ -130,10 +124,10 @@ def _ensure_schema(pg_cur) -> None:
         pg_cur.execute(stmt)
 
 
-def _rows_from_sqlite(sqlite_cur, table: str, columns: list[str]) -> list[tuple]:
+def _rows_from_sqlite(origem, table: str, columns: list[str]) -> list[tuple]:
+    # Identificadores vêm exclusivamente de TABLES; não de argumentos da CLI.
     cols = ", ".join(columns)
-    sqlite_cur.execute(f"SELECT {cols} FROM {table} ORDER BY id")
-    return sqlite_cur.fetchall()
+    return origem.executar(f"SELECT {cols} FROM main.{table} ORDER BY id")
 
 
 def _insert_rows(pg_cur, table: str, columns: list[str], rows: Iterable[tuple]) -> int:
@@ -161,10 +155,11 @@ def _reset_sequence(pg_cur, table: str) -> None:
     )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     _load_env_file()
     parser = argparse.ArgumentParser(description="Migra dados SQLite -> PostgreSQL")
-    parser.add_argument("--sqlite-path", default=_default_sqlite_path())
+    parser.add_argument("--sqlite-path", required=True,
+                        help="Caminho explícito de um SQLite existente")
     parser.add_argument("--pg-host", default=os.getenv("SEAGBH_DB_HOST", "127.0.0.1"))
     parser.add_argument("--pg-port", type=int, default=int(os.getenv("SEAGBH_DB_PORT", "5432")))
     parser.add_argument("--pg-db", default=os.getenv("SEAGBH_DB_NAME", "seagbh"))
@@ -175,33 +170,39 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Limpa tabelas de destino antes da carga (recomendado para primeira migração)",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def migrar(args: argparse.Namespace, *, conectar_postgres) -> int:
+    """Origem cooperativa somente leitura; contrato do destino ainda legado.
 
-    if not os.path.exists(args.sqlite_path):
-        print(f"SQLite não encontrado: {args.sqlite_path}")
-        return 1
+    Não confirma compatibilidade operacional, identidade física ou autorização
+    para TRUNCATE. O chamador deve garantir origem e destino autorizados.
+    """
+    caminho = Path(args.sqlite_path)
+    if not caminho.is_absolute():
+        # Não usar resolve/abspath: a barreira deve poder recusar links e '..'.
+        caminho = Path.cwd() / caminho
+    with ExitStack() as recursos:
+        origem = abrir_conexao_operacional(banco=caminho, somente_leitura=True)
+        recursos.callback(origem.fechar)
+        # Fixa o snapshot em main e valida a projeção das cinco tabelas antes
+        # de sequer conectar ao destino. Não substitui o diagnóstico de esquema.
+        origem.executar("SELECT name FROM main.sqlite_schema")
+        for table, columns in TABLES:
+            cols = ", ".join(columns)
+            origem.executar(f"SELECT {cols} FROM main.{table} LIMIT 0")
 
-    sqlite_conn = sqlite3.connect(args.sqlite_path)
-    sqlite_cur = sqlite_conn.cursor()
-
-    pg_conn = psycopg.connect(
-        host=args.pg_host,
-        port=args.pg_port,
-        dbname=args.pg_db,
-        user=args.pg_user,
-        password=args.pg_password,
-        connect_timeout=10,
-    )
-
-    try:
-        with pg_conn:
+        with conectar_postgres(
+            host=args.pg_host,
+            port=args.pg_port,
+            dbname=args.pg_db,
+            user=args.pg_user,
+            password=args.pg_password,
+            connect_timeout=10,
+        ) as pg_conn:
             with pg_conn.cursor() as pg_cur:
                 _ensure_schema(pg_cur)
-
                 if args.truncate:
                     pg_cur.execute(
                         "TRUNCATE TABLE movimentacoes, manutencao, auditoria, eventos, equipamentos RESTART IDENTITY CASCADE"
@@ -209,17 +210,31 @@ def main() -> int:
 
                 total = 0
                 for table, columns in TABLES:
-                    rows = _rows_from_sqlite(sqlite_cur, table, columns)
+                    rows = _rows_from_sqlite(origem, table, columns)
                     inserted = _insert_rows(pg_cur, table, columns, rows)
                     _reset_sequence(pg_cur, table)
                     total += inserted
-                    print(f"{table}: {inserted} registros")
+                    print(f"{table}: {inserted} registros preparados")
 
-                print(f"Migração concluída. Total de registros inseridos: {total}")
-        return 0
-    finally:
-        sqlite_conn.close()
-        pg_conn.close()
+            # Ainda dentro da transação PG: falha de fechamento da origem
+            # impede a confirmação normal do destino. setval legado não é
+            # transacional; a política de destino pertence a F.3b.
+            recursos.close()
+        return total
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        import psycopg  # type: ignore
+    except ImportError as exc:  # pragma: no cover - execução direta
+        raise SystemExit(
+            "Dependência ausente: instale 'psycopg[binary]' no ambiente atual."
+        ) from exc
+
+    total = migrar(args, conectar_postgres=psycopg.connect)
+    print(f"Migração concluída. Total de registros inseridos: {total}")
+    return 0
 
 
 if __name__ == "__main__":
