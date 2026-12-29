@@ -329,6 +329,23 @@ class BarreiraSQLite(unittest.TestCase):
             self.assertEqual(cliente.receber(), {"evento": "leitura_externa", "valor": 7})
         self.assertEqual(self.estado_arquivos(), antes)
 
+    def test_cliente_externo_tambem_pode_confirmar_escrita_sob_manutencao(self):
+        # Controle negativo intencional: o lock de coordenação não é um
+        # lock SQLite nem autorização de substituição física do arquivo.
+        with self.obter("manutencao"):
+            filho = subprocess.run(
+                [sys.executable, "-B", "-W", "error::ResourceWarning", "-c",
+                 "import sqlite3,sys; from pathlib import Path; from contextlib import closing; "
+                 "caminho=Path(sys.argv[1]).as_uri()+'?mode=rw'; "
+                 "c=sqlite3.connect(caminho,uri=True,timeout=0); "
+                 "c.execute('PRAGMA user_version=8').close(); c.commit(); c.close()",
+                 str(self.banco)],
+                check=True, capture_output=True, text=True, timeout=10)
+            self.assertEqual(filho.stderr, "")
+            with closing(sqlite3.connect(self.banco.as_uri()+"?mode=ro", uri=True)) as conn:
+                with closing(conn.execute("PRAGMA user_version")) as cursor:
+                    self.assertEqual(cursor.fetchone(), (8,))
+
     def test_backend_recusado_antes_de_io(self):
         with patch.object(Path, "lstat") as lstat, patch.object(servico, "_plataforma") as plataforma:
             for funcao in (servico.adquirir_uso_operacional, servico.adquirir_manutencao,

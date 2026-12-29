@@ -78,6 +78,81 @@ class ConexaoSQLiteProtegidaTests(unittest.TestCase):
         )):
             pass
 
+    def test_snapshot_ro_entre_processos_e_limite_do_checkpoint(self):
+        self.preparar_wal()
+        with protegido.abrir_conexao_operacional(banco=self.banco,
+                                                  somente_leitura=True) as leitura:
+            self.assertEqual(leitura.executar("SELECT id FROM registros ORDER BY id"),
+                             [(1,), (2,)])
+            filho = subprocess.run(
+                [sys.executable, "-B", "-W", "error::ResourceWarning", "-c",
+                 "from pathlib import Path; import sys; "
+                 "from src.core.conexao_sqlite_protegida import abrir_conexao_operacional; "
+                 "c=abrir_conexao_operacional(banco=Path(sys.argv[1]),somente_existente=True); "
+                 "c.executar('INSERT INTO registros VALUES (3)'); c.commit(); c.fechar()",
+                 str(self.banco)],
+                capture_output=True, text=True, timeout=15, check=True)
+            self.assertEqual(filho.stderr, "")
+            self.assertEqual(leitura.executar("SELECT id FROM registros ORDER BY id"),
+                             [(1,), (2,)])
+            self.assertEqual(self.sondar(), "ocupado")
+            self.assertEqual(self.sondar("checkpoint")[0], 1)
+        self.assertEqual(self.sondar(), "adquirida")
+        self.assertEqual(self.sondar("checkpoint")[0], 0)
+        with protegido.abrir_conexao_operacional(banco=self.banco,
+                                                  somente_leitura=True) as nova:
+            self.assertEqual(nova.executar("SELECT id FROM registros ORDER BY id"),
+                             [(1,), (2,), (3,)])
+
+    def test_preparacao_ro_falha_e_close_incerto_retem_concessao(self):
+        self.preparar_wal()
+
+        class Conexao(sqlite3.Connection):
+            falhar = True
+
+            def set_authorizer(self, callback):
+                raise sqlite3.OperationalError("authorizer sintetico")
+
+            def close(self):
+                if self.falhar:
+                    raise sqlite3.OperationalError("close sintetico")
+                super().close()
+
+        original = sqlite3.connect
+        abertas = []
+        def abrir(caminho, **opcoes):
+            self.assertEqual(caminho, self.banco.as_uri()+"?mode=ro")
+            self.assertTrue(opcoes["uri"])
+            conexao = original(caminho, factory=Conexao, **opcoes)
+            abertas.append(conexao)
+            return conexao
+
+        antes = protegido._SESSOES_ABERTAS.copy()
+        with patch.object(protegido.sqlite3, "connect", side_effect=abrir):
+            with self.assertRaises(protegido.FechamentoPendente) as erro:
+                protegido.abrir_conexao_operacional(banco=self.banco, somente_leitura=True)
+        try:
+            self.assertEqual(len(abertas), 1)
+            self.assertEqual(len(protegido._SESSOES_ABERTAS - antes), 1)
+            self.assertEqual(self.sondar(), "ocupado")
+        finally:
+            for conexao in abertas:
+                conexao.falhar = False
+            erro.exception.fechar()
+        self.assertEqual(protegido._SESSOES_ABERTAS, antes)
+        self.assertEqual(self.sondar(), "adquirida")
+
+    def test_aborto_snapshot_ro_nao_libera_concessao_nem_reabre_leitura(self):
+        self.preparar_wal()
+        with protegido.abrir_conexao_operacional(banco=self.banco,
+                                                  somente_leitura=True) as leitura:
+            self.assertEqual(leitura.executar("SELECT COUNT(*) FROM registros"), [(2,)])
+            leitura.rollback()
+            with self.assertRaisesRegex(RuntimeError, "sqlite_snapshot_consulta_encerrado"):
+                leitura.executar("SELECT COUNT(*) FROM registros")
+            self.assertEqual(self.sondar(), "ocupado")
+        self.assertEqual(self.sondar(), "adquirida")
+
     def test_bloqueio_antes_de_connect_e_liberacao_apos_close(self):
         original = sqlite3.connect
         chamados = []
