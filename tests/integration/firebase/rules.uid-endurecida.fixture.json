@@ -1,0 +1,63 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "licenses": {
+      "$license_id": {
+        ".read": true,
+        ".write": "auth !== null && auth.uid === 'uid-admin-sintetica' && auth.token.exp * 1000 > now",
+        ".validate": "$license_id.matches(/^[0-9a-f]{12}$/) && newData.hasChildren()",
+        "auto_renew": {
+          ".validate": "newData.isBoolean()"
+        },
+        "revoked_at": {
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,6})?$/)"
+        },
+        "expiry_override": {
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/)"
+        },
+        "alerts_muted_until": {
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/)"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "revoked": {
+      "$revoked_id": {
+        ".read": false,
+        ".write": "auth !== null && auth.uid === 'uid-admin-sintetica' && auth.token.exp * 1000 > now",
+        ".validate": "$revoked_id.matches(/^[0-9a-f]{12}$/) && (newData.isBoolean() || (newData.isString() && newData.val().matches(/^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,6})?$/)))"
+      }
+    },
+    "updates": {
+      "$update_id": {
+        ".read": true,
+        ".write": "$update_id === 'latest' && auth !== null && auth.uid === 'uid-admin-sintetica' && auth.token.exp * 1000 > now && newData.exists()",
+        ".validate": "newData.hasChildren(['version', 'url', 'sha256'])",
+        "version": {
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9]{1,9}(\\.[0-9]{1,9}){0,4}(-[A-Za-z0-9._-]{1,32})?$/)"
+        },
+        "url": {
+          ".validate": "newData.isString() && newData.val().length <= 500 && newData.val().matches(/^https:\\/\\/[A-Za-z0-9._~:\\/\\?#\\[\\]@!$&'()*+,;=%-]+$/)"
+        },
+        "sha256": {
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9a-fA-F]{64}$/)"
+        },
+        "changelog": {
+          ".validate": "newData.isString()"
+        },
+        "data": {
+          ".validate": "newData.isString()"
+        },
+        "obrigatoria": {
+          ".validate": "newData.isBoolean()"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    }
+  }
+}

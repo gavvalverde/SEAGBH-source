@@ -1,0 +1,80 @@
+name: Firebase Emulator Rules Regression
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "tests/integration/firebase/**"
+      - ".github/workflows/firebase-emulator-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "tests/integration/firebase/**"
+      - ".github/workflows/firebase-emulator-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firebase-emulator-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  emulator:
+    name: Firebase Emulator (${{ matrix.politica }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - politica: historica
+            argumento: ""
+          - politica: uid
+            argumento: "--politica-uid"
+          - politica: claims
+            argumento: "--politica-k70"
+          - politica: uid-endurecida
+            argumento: "--politica-uid-endurecida"
+    steps:
+      - name: Checkout sem credenciais persistidas
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          check-latest: false
+      - name: Preparar CLI em ambiente descartavel
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          java -version
+          python -B -c 'import sys; assert sys.version_info[:2] == (3, 12)'
+          node -e 'if (Number(process.versions.node.split(".")[0]) < 20) process.exit(1)'
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/firebase-cli"
+          npm install --prefix "$RUNNER_TEMP/firebase-cli" --no-audit --no-fund --registry=https://registry.npmjs.org firebase-tools@14.27.0
+          echo "$RUNNER_TEMP/firebase-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Executar contrato no projeto demo local
+        shell: bash
+        env:
+          POLITICA: ${{ matrix.argumento }}
+        run: |
+          set -euo pipefail
+          firebase --version
+          case "$POLITICA" in
+            ""|--politica-uid|--politica-k70|--politica-uid-endurecida) ;;
+            *) exit 1 ;;
+          esac
+          args=()
+          if [[ -n "$POLITICA" ]]; then args+=("$POLITICA"); fi
+          python -B tests/integration/firebase/run.py "${args[@]}"
