@@ -17,6 +17,7 @@ on:
       - "tests/unit/test_migracao_licenciamento_v2.py"
       - "tests/unit/test_referencia_licenciamento_v2.py"
       - "tests/unit/test_cliente_autenticado_v2.py"
+      - "tests/unit/test_integracao_migrada_v2.py"
       - "tests/unit/test_autoridade_lab.py"
       - "tests/unit/test_protocolo_licenca_v2.py"
       - "tests/requirements-autorizacao-v2.txt"
@@ -37,6 +38,7 @@ on:
       - "tests/unit/test_migracao_licenciamento_v2.py"
       - "tests/unit/test_referencia_licenciamento_v2.py"
       - "tests/unit/test_cliente_autenticado_v2.py"
+      - "tests/unit/test_integracao_migrada_v2.py"
       - "tests/unit/test_autoridade_lab.py"
       - "tests/unit/test_protocolo_licenca_v2.py"
       - "tests/requirements-autorizacao-v2.txt"
@@ -76,6 +78,7 @@ jobs:
             /tests/unit/test_migracao_licenciamento_v2.py
             /tests/unit/test_referencia_licenciamento_v2.py
             /tests/unit/test_cliente_autenticado_v2.py
+            /tests/unit/test_integracao_migrada_v2.py
             /tests/unit/test_autoridade_lab.py
             /tests/__init__.py
             /tests/unit/__init__.py
@@ -114,4 +117,5 @@ jobs:
                               "tests.unit.test_identidade_licenciamento_v2",
                               "tests.unit.test_migracao_licenciamento_v2",
                               "tests.unit.test_referencia_licenciamento_v2",
-                              "tests.unit.test_cliente_autenticado_v2"], env=env, check=True)
+                              "tests.unit.test_cliente_autenticado_v2",
+                              "tests.unit.test_integracao_migrada_v2"], env=env, check=True)

@@ -282,11 +282,15 @@ class AutoridadeLicenciamentoLab:
         with self.registro.transacao(gravar=True) as d:
             self._raiz_atual(d)
             agora = self._agora(d)
-            l = self._licenca(d, licenca)
-            l["terminal"] = True
-            if l.get("revogada_em") is None:
-                l["revogada_em"] = agora
-            d["nonces"] = {k: n for k, n in d["nonces"].items() if n["licenca"] != licenca}
+            self._revogar(d, licenca, agora)
+
+    def _revogar(self, d, licenca, agora):
+        """Negativa interna sob transação já aberta; não depende de assinador."""
+        l = self._licenca(d, licenca)
+        l["terminal"] = True
+        if l.get("revogada_em") is None:
+            l["revogada_em"] = agora
+        d["nonces"] = {k: n for k, n in d["nonces"].items() if n["licenca"] != licenca}
 
     def publicar_estado(self, licenca, dispositivo):
         """Publica negativa ou regularização, sem emitir autorização ou reservar vaga.
