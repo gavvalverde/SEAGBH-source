@@ -179,6 +179,58 @@ class IntegracaoMigradaTest(unittest.TestCase):
         with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
             self.i.verificar_offline(self.c)
 
+    def test_propagacao_interrompida_antes_commit_recusa_e_reconsulta(self):
+        self.ativar()
+        self.i.sincronizar(self.c)
+        self.revogar_origem()
+        original = self.f.reg._confirmar_referencia
+        def falha(db):
+            raise RuntimeError("interrupcao")
+        self.f.reg._confirmar_referencia = falha
+        try:
+            with self.assertRaisesRegex(RuntimeError, "interrupcao"):
+                self.i.sincronizar(self.c)
+        finally:
+            self.f.reg._confirmar_referencia = original
+        self.assertFalse(self.estado_destino()["terminal"])
+        with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
+            self.i.verificar_offline(self.c)
+        with self.assertRaisesRegex(p.Recusa, "bloqueio_terminal"):
+            self.i.sincronizar(self.c)
+        self.assertTrue(self.estado_destino()["terminal"])
+        self.assertTrue(self.estado_cliente()["terminal"])
+
+    def test_falha_assinador_referencia_nao_desfaz_propagacao(self):
+        self.ativar()
+        self.i.sincronizar(self.c)
+        self.revogar_origem()
+        original = self.emissor.assinar
+        self.emissor.assinar = Mock(side_effect=p.Recusa("referencia_indisponivel"))
+        try:
+            with self.assertRaisesRegex(p.Recusa, "referencia_indisponivel"):
+                self.i.sincronizar(self.c)
+        finally:
+            self.emissor.assinar = original
+        self.assertTrue(self.estado_destino()["terminal"])
+        self.assertFalse(self.estado_cliente()["terminal"])
+        with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
+            self.i.verificar_offline(self.c)
+        with self.assertRaisesRegex(p.Recusa, "bloqueio_terminal"):
+            self.i.sincronizar(self.c)
+        self.assertTrue(self.estado_cliente()["terminal"])
+
+    def test_api_isolada_nao_substitui_fronteira_integrada(self):
+        self.ativar()
+        self.i.sincronizar(self.c)
+        self.revogar_origem()
+        # Controle negativo: C.2 isolada ainda não observou a origem.
+        self.assertFalse(self.a.referencia(self.v.licenca,
+                                         self.v.dispositivo).bloqueio_terminal)
+        with self.assertRaisesRegex(p.Recusa, "bloqueio_terminal"):
+            self.i.sincronizar(self.c)
+        self.assertTrue(self.a.referencia(self.v.licenca,
+                                        self.v.dispositivo).bloqueio_terminal)
+
     def test_propagacao_interrompida_apos_commit_e_recuperada(self):
         self.ativar()
         self.i.sincronizar(self.c)
