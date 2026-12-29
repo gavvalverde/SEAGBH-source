@@ -2,6 +2,8 @@
 
 **Não executar contra bancos reais.** O caminho PostgreSQL direto não é a arquitetura Supabase multiempresa (ver docs/arquitetura-multiativacao.md). F.3a protege a origem; F.3b restringe a carga ao schema novo e isolado em ambiente autorizado de homologação. Nenhum teste real de PostgreSQL ou aceite operacional foi realizado.
 
+Os manuais históricos docs/manual_implantacao_postgresql_v2.txt e .pdf descrevem a CLI antiga e não são instruções de implantação válidas para este contrato. Não executar seus comandos de migração.
+
 O comando histórico com --truncate foi aposentado: a opção é recusada, sem conexão. Não existe modo de sobrescrever, anexar ou reutilizar tabelas existentes. O aplicativo PostgreSQL legado permanece inalterado e não seleciona automaticamente o schema criado.
 
 ## Contrato de homologação futura

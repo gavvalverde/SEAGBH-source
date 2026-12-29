@@ -1273,6 +1273,25 @@ class MigracaoOrigemSQLiteTests(unittest.TestCase):
                 abrir.assert_not_called()
         self.conectar_pg.assert_not_called()
 
+    def test_libpq_implicito_e_argumento_sensivel_recusados(self):
+        for chave in ("PGHOSTADDR", "PGSERVICE"):
+            with self.subTest(chave=chave), \
+                 patch.dict(os.environ, {chave: "desvio-sintetico"}), \
+                 patch.object(self.migracao, "abrir_conexao_operacional") as abrir:
+                with self.assertRaisesRegex(self.migracao.ErroMigracao,
+                                            "configuracao_libpq_implicita"):
+                    self._migrar()
+                abrir.assert_not_called()
+        self.conectar_pg.assert_not_called()
+        destino = ["--pg-host", self.args.pg_host, "--pg-port", str(self.args.pg_port),
+                   "--pg-db", self.args.pg_db, "--pg-user", self.args.pg_user,
+                   "--pg-schema", self.args.pg_schema, "--confirmar-homologacao",
+                   "--sqlite-path", str(self.banco), "--pg-password", "segredo-sintetico"]
+        saida = StringIO()
+        with redirect_stderr(saida), self.assertRaises(SystemExit):
+            self.migracao.parse_args(destino)
+        self.assertNotIn("segredo-sintetico", saida.getvalue())
+
     def test_destino_explicitamente_novo_e_identidade_conferida(self):
         self._criar()
         self.assertEqual(self._migrar(), 1)
@@ -1371,9 +1390,14 @@ class MigracaoOrigemSQLiteTests(unittest.TestCase):
         self.cur.executemany.side_effect = None
         self.pg.rollback.side_effect = None
         self.pg.close.side_effect = OSError("close")
-        with self.assertRaisesRegex(self.migracao.ErroMigracao,
-                                    "commit_confirmado_fechamento_destino_pendente"):
-            self._migrar()
+        # Uma exceção já tratada pelo chamador não pertence à migração.
+        try:
+            raise ValueError("contexto externo")
+        except ValueError as externa:
+            with self.assertRaisesRegex(self.migracao.ErroMigracao,
+                                        "commit_confirmado_fechamento_destino_pendente"):
+                self._migrar()
+            self.assertFalse(getattr(externa, "__notes__", ()))
         self.pg.commit.assert_called_once_with()
         self.pg.rollback.assert_not_called()
         self._verificar_livre()

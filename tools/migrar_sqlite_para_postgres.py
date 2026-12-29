@@ -64,6 +64,8 @@ class ErroMigracao(RuntimeError):
 
 
 def _validar_destino(args: argparse.Namespace, senha: str) -> str:
+    if os.getenv("PGHOSTADDR") or os.getenv("PGSERVICE"):
+        raise ErroMigracao("configuracao_libpq_implicita")
     if getattr(args, "truncate", False) is not False:
         raise ErroMigracao("truncate_nao_permitido")
     if getattr(args, "confirmar_homologacao", False) is not True:
@@ -197,8 +199,16 @@ def _reset_sequence(pg_cur, schema: str, table: str, proximo: int) -> None:
     pg_cur.execute(f"ALTER SEQUENCE {schema}.{table}_id_seq RESTART WITH {proximo}")
 
 
+class _ParserMigracao(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse pode reproduzir argumentos desconhecidos, inclusive uma
+        # senha passada por engano no antigo --pg-password.
+        super().error("argumentos inválidos ou incompletos; consulte --help.")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Carga de homologação SQLite -> PostgreSQL")
+    parser = _ParserMigracao(description="Carga de homologação SQLite -> PostgreSQL",
+                             allow_abbrev=False)
     parser.add_argument("--sqlite-path", required=True)
     parser.add_argument("--pg-host", required=True)
     parser.add_argument("--pg-port", type=int, required=True)
@@ -211,7 +221,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--truncate", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.truncate:
-        parser.error("--truncate não é permitido; utilize um schema novo.")
+        parser.exit(2, "Migração recusada: --truncate não é permitido.\n")
     return args
 
 
@@ -247,6 +257,7 @@ def migrar(args: argparse.Namespace, *, conectar_postgres, senha_postgres: str) 
             options="-c search_path=pg_catalog",
             target_session_attrs="read-write",
         )
+        pendente = None
         try:
             try:
                 if pg_conn.autocommit is not False:
@@ -276,8 +287,10 @@ def migrar(args: argparse.Namespace, *, conectar_postgres, senha_postgres: str) 
                 # O servidor pode ter confirmado antes da perda da resposta.
                 # Não repetir, apagar o schema nem alegar rollback confirmado.
                 raise ErroMigracao("commit_destino_indeterminado") from None
+        except BaseException as erro:
+            pendente = erro
+            raise
         finally:
-            pendente = sys.exc_info()[1]
             try:
                 pg_conn.close()
             except BaseException:
@@ -290,11 +303,7 @@ def migrar(args: argparse.Namespace, *, conectar_postgres, senha_postgres: str) 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    # Não ler .env nem aceitar senha por argumentos/valores padrão. Impedir
-    # redirecionamento libpq por hostaddr ou serviço em ambiente da CLI.
-    if os.getenv("PGHOSTADDR") or os.getenv("PGSERVICE"):
-        print("Migração recusada: configuração libpq implícita.", file=sys.stderr)
-        return 2
+    # Não ler .env nem aceitar senha por argumentos/valores padrão.
     senha = os.getenv("SEAGBH_DB_PASSWORD", "")
     try:
         _validar_destino(args, senha)
