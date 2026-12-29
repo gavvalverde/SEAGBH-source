@@ -92,6 +92,115 @@ class RestauracaoSQLite(unittest.TestCase):
         return contexto.exception
 
 
+    def validar_catalogado(self, **mudancas):
+        args = dict(backend="sqlite", backup=self.candidato, pasta_backups=self.pasta)
+        args.update(mudancas)
+        return servico.validar_candidato_catalogado(**args)
+
+    def _retencao_subprocesso(self):
+        codigo = """
+import json, sys
+from src.core.backup_sqlite import aplicar_retencao, ErroBackup
+try:
+    resultado = aplicar_retencao(backend="sqlite", pasta=sys.argv[1], manter=1)
+    print(json.dumps({"removidos": [p.name for p in resultado.removidos]}))
+except ErroBackup as erro:
+    print(json.dumps({"erro": erro.codigo}))
+"""
+        filho = subprocess.run(
+            [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", codigo,
+             str(self.pasta)], cwd=Path(__file__).resolve().parents[2],
+            capture_output=True, text=True, timeout=20, check=True)
+        self.assertEqual(filho.stderr, "")
+        return json.loads(filho.stdout)
+
+    def test_catalogado_reserva_as_duas_leituras_contra_retencao_em_processo(self):
+        # Ordenação determinística, sem esperar o relógio avançar.
+        antigo = self.pasta / ("seagbh-sqlite-v1-20000101T000000000000Z-" + "0"*32 + ".db")
+        self.candidato.rename(antigo)
+        self.candidato = antigo
+        novo = backup.criar_backup(backend="sqlite", origem=self.fonte,
+                                   pasta=self.pasta, manter=None).caminho
+        digest = sha(antigo)
+        destino = sha(self.destino)
+        validacao_real, estrutura_real = servico.validar_backup, servico._estrutura
+        fases = []
+
+        def conferir(fase, funcao, *args, **kwargs):
+            self.assertEqual(self._retencao_subprocesso(), {"erro": "pasta_ocupada"})
+            self.assertEqual(sha(antigo), digest)
+            fases.append(fase)
+            return funcao(*args, **kwargs)
+
+        with patch.object(servico, "validar_backup",
+                          side_effect=lambda *a, **k: conferir("backup", validacao_real, *a, **k)), \
+             patch.object(servico, "_estrutura",
+                          side_effect=lambda *a, **k: conferir("estrutura", estrutura_real, *a, **k)):
+            candidato = self.validar_catalogado()
+        self.assertEqual(fases, ["backup", "estrutura"])
+        self.assertEqual(candidato.validacao.sha256, digest)
+        self.assertEqual(candidato.caminho, antigo)
+        self.assertIn("reserva_catalogo_encerrada_revalidar_antes_de_usar", candidato.avisos)
+        self.assertFalse((self.pasta / backup._LOCK).exists())
+        self.assertEqual(self._retencao_subprocesso(), {"removidos": [antigo.name]})
+        self.assertFalse(antigo.exists())
+        self.assertTrue(novo.is_file())
+        self.assertEqual(sha(self.destino), destino)
+
+    def test_catalogado_ocupado_recusa_antes_de_sqlite_e_preserva_lock(self):
+        avisos = []
+        with backup._exclusao(self.pasta, avisos):
+            lock = self.pasta / backup._LOCK
+            antes = lock.stat()
+            with patch.object(sqlite3, "connect") as abrir:
+                self.erro("pasta_ocupada", self.validar_catalogado)
+            abrir.assert_not_called()
+            self.assertEqual(lock.stat(), antes)
+        self.assertEqual(avisos, [])
+        self.assertFalse(lock.exists())
+
+    def test_catalogado_falha_validacao_libera_reserva_sem_alterar_arquivos(self):
+        antes = self.estado()
+        with patch.object(servico, "_estrutura", side_effect=sqlite3.OperationalError("sintetico")):
+            self.erro("inspecao_falhou", self.validar_catalogado)
+        self.assertEqual(self.estado(), antes)
+        self.assertEqual(self.validar_catalogado().validacao.sha256, sha(self.candidato))
+
+    def test_catalogado_recusa_entrada_fora_do_namespace_antes_do_lock(self):
+        invalido = self.pasta / ("seagbh-sqlite-v1-20009999T000000000000Z-" + "1"*32 + ".db")
+        fora = self.raiz / self.candidato.name
+        antes = self.estado()
+        with patch.object(servico, "_exclusao") as lock, patch.object(sqlite3, "connect") as abrir:
+            for mudanca, codigo in (
+                ({"backup": fora}, "candidato_fora_do_catalogo"),
+                ({"backup": self.pasta / "manual.db"}, "candidato_fora_do_catalogo"),
+                ({"backup": invalido}, "nome_catalogado_invalido"),
+                ({"backend": "postgres"}, "backend_nao_suportado"),
+                ({"prazo": 0}, "prazo_invalido"),
+            ):
+                with self.subTest(codigo=codigo):
+                    self.erro(codigo, lambda: self.validar_catalogado(**mudanca))
+            lock.assert_not_called()
+            abrir.assert_not_called()
+        self.assertEqual(self.estado(), antes)
+
+    def test_catalogado_limpeza_incerta_nao_entrega_diagnostico_limpo(self):
+        lock = self.pasta / backup._LOCK
+        unlink = Path.unlink
+        def falhar(caminho, *args, **kwargs):
+            if caminho == lock:
+                raise PermissionError("sintetico")
+            return unlink(caminho, *args, **kwargs)
+
+        antes = self.estado()
+        with patch.object(Path, "unlink", falhar):
+            self.erro("limpeza_lock_falhou", self.validar_catalogado)
+        self.assertTrue(lock.is_file())
+        self.erro("pasta_ocupada", self.validar_catalogado)
+        # Somente o fixture de teste remove o lock residual deliberadamente.
+        lock.unlink()
+        self.assertEqual(self.estado(), antes)
+
     def _candidato_contrato(self, nome, dados=""):
         caminho = self.raiz / (nome + ".db")
         with closing(sqlite3.connect(caminho)) as conn:
