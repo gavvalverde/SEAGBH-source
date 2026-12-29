@@ -191,6 +191,189 @@ class DatabaseSQLiteProtegidoTests(unittest.TestCase):
         self.assertEqual(self.query_externa("SELECT id FROM eventos"), [(40,)])
         self.assertEqual(self.sondar(), "livre")
 
+    def abrir_padrao(self):
+        with patch.object(database, "_load_env_file"), \
+             patch.object(database, "get_db_path", return_value=str(self.banco)), \
+             patch.dict(os.environ, {"SEAGBH_DB_ENGINE": "sqlite"}, clear=True):
+            db = database.Database()
+        self.addCleanup(db.fechar)
+        return db
+
+    def injetar_conexao_padrao(self, tipo):
+        def conectar(caminho, **opcoes):
+            self.assertEqual(Path(caminho), self.banco)
+            return self.conectar(caminho, factory=tipo, **opcoes)
+        return patch.object(sqlite3, "connect", side_effect=conectar)
+
+    def test_padrao_segundo_alter_falho_reverte_e_permita_reabrir(self):
+        self.criar_legado()
+        etapas = []
+        conexoes = []
+
+        class CursorFalho(sqlite3.Cursor):
+            def execute(self, sql, params=()):
+                if sql.startswith("ALTER TABLE eventos ADD COLUMN"):
+                    etapas.append((sql.split()[5], self.connection.in_transaction))
+                    if sql.startswith("ALTER TABLE eventos ADD COLUMN notas"):
+                        raise sqlite3.OperationalError("segundo alter sintético")
+                return super().execute(sql, params)
+
+        class Conexao(sqlite3.Connection):
+            def cursor(self):
+                return super().cursor(factory=CursorFalho)
+
+            def close(self):
+                conexoes.append(self)
+                super().close()
+
+        with self.injetar_conexao_padrao(Conexao):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "segundo alter sintético"):
+                self.abrir_padrao()
+        self.assertEqual(etapas, [("local_evento", True), ("notas", True)])
+        self.assertEqual(len(conexoes), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conexoes[0].execute("SELECT 1")
+        self.assertFalse({"local_evento", "notas"} & {
+            row[1] for row in self.query_externa("PRAGMA table_info(eventos)")})
+        self.assertEqual(self.query_externa("SELECT id, nome_evento FROM eventos"),
+                         [(40, "Legado")])
+        self.assertEqual(self.query_externa("SELECT seq FROM sqlite_sequence WHERE name='eventos'"),
+                         [(40,)])
+
+        db = self.abrir_padrao()
+        self.assertEqual(db.obter_evento(40)["local_evento"], "Não especificado")
+        self.assertEqual(db.obter_notas(40), "")
+        self.assertEqual(self.criar_evento(db), 41)
+        db.fechar()
+        reaberto = self.abrir_padrao()
+        self.assertEqual([e[0] for e in reaberto.listar_eventos()], [41, 40])
+
+    def test_padrao_commit_migracao_falho_reverte_ambos_alters(self):
+        self.criar_legado()
+        etapas = []
+
+        class Conexao(sqlite3.Connection):
+            def commit(self):
+                etapas.append(("commit", self.in_transaction))
+                # O bootstrap já confirmou; falha apenas antes do commit dos ALTERs.
+                if self.in_transaction:
+                    raise sqlite3.OperationalError("commit da migração sintético")
+                super().commit()
+
+            def rollback(self):
+                etapas.append(("rollback", self.in_transaction))
+                super().rollback()
+
+        with self.injetar_conexao_padrao(Conexao):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "commit da migração sintético"):
+                self.abrir_padrao()
+        self.assertEqual(etapas, [("commit", False), ("commit", True), ("rollback", True)])
+        self.assertFalse({"local_evento", "notas"} & {
+            row[1] for row in self.query_externa("PRAGMA table_info(eventos)")})
+        self.assertEqual(self.query_externa("SELECT id, nome_evento FROM eventos"),
+                         [(40, "Legado")])
+        db = self.abrir_padrao()
+        self.assertEqual(self.criar_evento(db), 41)
+
+    def test_padrao_interrupcao_migracao_preserva_coluna_preexistente(self):
+        self.criar_legado()
+        with closing(self.conectar(self.banco)) as conn:
+            conn.execute("ALTER TABLE eventos ADD COLUMN local_evento TEXT NOT NULL DEFAULT 'Sala'")
+            conn.execute("UPDATE eventos SET local_evento='Sala histórica' WHERE id=40")
+            conn.commit()
+        interrupcao = KeyboardInterrupt("migração interrompida após escrita")
+        etapas = []
+
+        class CursorFalho(sqlite3.Cursor):
+            def execute(self, sql, params=()):
+                resultado = super().execute(sql, params)
+                if sql.startswith("ALTER TABLE eventos ADD COLUMN"):
+                    etapas.append(sql.split()[5])
+                    raise interrupcao
+                return resultado
+
+        class Conexao(sqlite3.Connection):
+            def cursor(self):
+                return super().cursor(factory=CursorFalho)
+
+        with self.injetar_conexao_padrao(Conexao):
+            with self.assertRaises(KeyboardInterrupt) as capturada:
+                self.abrir_padrao()
+        self.assertIs(capturada.exception, interrupcao)
+        self.assertEqual(etapas, ["notas"])
+        self.assertNotIn("notas", {row[1] for row in self.query_externa("PRAGMA table_info(eventos)")})
+        self.assertEqual(self.query_externa("SELECT id, local_evento FROM eventos"),
+                         [(40, "Sala histórica")])
+        db = self.abrir_padrao()
+        self.assertEqual(db.obter_evento(40)["local_evento"], "Sala histórica")
+        self.assertEqual(db.obter_notas(40), "")
+
+    def test_padrao_duas_inicializacoes_serializam_inspecao_e_alters(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.criar_legado()
+        # Evita confundir disputa da migração com a primeira conversão do journal.
+        with closing(self.conectar(self.banco)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        chegada = threading.Barrier(2, timeout=10)
+        segunda_tentativa = threading.Event()
+        mutex = threading.Lock()
+        tentativas = []
+        alters = []
+        inspecoes = []
+        original = database.Database._atualizar_estrutura
+
+        def migrar(db):
+            # As duas conexões já passaram pelo bootstrap; a disputa é real no SQLite.
+            chegada.wait()
+            return original(db)
+
+        class CursorObservado(sqlite3.Cursor):
+            def execute(self, sql, params=()):
+                if sql == "BEGIN IMMEDIATE":
+                    with mutex:
+                        tentativas.append(threading.get_ident())
+                        if len(tentativas) == 2:
+                            segunda_tentativa.set()
+                    resultado = super().execute(sql, params)
+                    if not segunda_tentativa.wait(10):
+                        raise AssertionError("segunda tentativa de BEGIN ausente")
+                    return resultado
+                if sql == "PRAGMA table_info(eventos)":
+                    with mutex:
+                        inspecoes.append(self.connection.in_transaction)
+                if sql.startswith("ALTER TABLE eventos ADD COLUMN"):
+                    with mutex:
+                        alters.append(sql.split()[5])
+                return super().execute(sql, params)
+
+        class Conexao(sqlite3.Connection):
+            def cursor(self):
+                return super().cursor(factory=CursorObservado)
+
+        def abrir_e_fechar():
+            db = database.Database()
+            try:
+                return db.obter_evento(40)["local_evento"], db.obter_notas(40)
+            finally:
+                db.fechar()
+
+        with patch.object(database, "_load_env_file"), \
+             patch.object(database, "get_db_path", return_value=str(self.banco)), \
+             patch.dict(os.environ, {"SEAGBH_DB_ENGINE": "sqlite"}, clear=True), \
+             patch.object(database.Database, "_atualizar_estrutura", migrar), \
+             self.injetar_conexao_padrao(Conexao), ThreadPoolExecutor(max_workers=2) as pool:
+            tarefas = [pool.submit(abrir_e_fechar) for _ in range(2)]
+            self.assertEqual([t.result(timeout=45) for t in tarefas],
+                             [("Não especificado", ""), ("Não especificado", "")])
+        self.assertEqual(len(set(tentativas)), 2)
+        self.assertEqual(inspecoes, [True] * 4)
+        self.assertEqual(alters, ["local_evento", "notas"])
+        self.assertEqual(self.query_externa("SELECT id, nome_evento FROM eventos"),
+                         [(40, "Legado")])
+        db = self.abrir_padrao()
+        self.assertEqual(self.criar_evento(db), 41)
+
     def test_rollback_evento_com_falha_sqlite_ou_iterador_python(self):
         db = self.abrir()
         db.cadastrar_equipamento("EQ1", "Mesa", "", "")
@@ -470,6 +653,7 @@ class DatabasePostgresTests(unittest.TestCase):
             chamadas = cursor.execute.call_args_list
             sqls = [call.args[0] for call in chamadas]
             self.assertTrue(any("id SERIAL PRIMARY KEY" in sql for sql in sqls))
+            self.assertNotIn("BEGIN IMMEDIATE", sqls)
             self.assertTrue(any("RETURNING id" in sql and "%s" in sql for sql in sqls))
             self.assertTrue(any(call.args[1][:2] == (73, 7)
                                 for call in chamadas if "INSERT INTO movimentacoes" in call.args[0]))

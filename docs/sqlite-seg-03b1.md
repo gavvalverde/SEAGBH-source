@@ -1,0 +1,17 @@
+# SEG-03B.1 — Atomicidade da atualização de esquema SQLite
+Base: `da8ef69b34d9f4924a0f9204f343c99eede496e2` (SEG-03A, S01). Alteração limitada ao método Database._atualizar_estrutura e testes de regressão; não muda DDL, caminho de banco, startup de licenciamento, barreira, PostgreSQL, backup ou restauração.
+## Evidência anterior à correção
+Controle local de mecanismo com Python 3.13.5 / SQLite 3.46.1: método legado extraído do código, cursor real injetando OperationalError no segundo ALTER, fixture descartável e leitura por outra conexão. Resultado: retorno normal, colunas id/nome/local_evento persistidas, linha (40, Legado) preservada, notas ausente. O clone completo não estava acessível por DNS no ambiente local; não é execução do Database completo nem da matriz oficial.
+## Contrato
+SQLite padrão e protegido iniciam BEGIN IMMEDIATE antes de consultar as colunas, executam apenas os ALTERs necessários e confirmam uma única transação de atualização. Qualquer BaseException no bloco invoca a recuperação existente e propaga a falha. O construtor encerra recursos em caso de falha, sem confirmar escritas pendentes. A recuperação protegida continua sob a concessão existente. A recuperação pode falhar; o bloqueio/fechamento existentes permanecem aplicáveis. Uma falha ambígua após commit efetivo não pode ser revertida retroativamente; não se promete atomicidade entre operações externas.
+PostgreSQL mantém o ramo legado com as mesmas verificações, tratamento de exceções e commit; não é uma aprovação dessa política. Mudanças no PostgreSQL exigem frente independente.
+## Regressões
+Amplia tests/unit/test_database_sqlite_protegido.py com quatro casos para a rota padrão:
+- Segundo ALTER falha antes da execução: primeiro executado dentro da transação, ambos ausentes após falha, conexão fechada, dados e sequência preservados; retry e nova abertura.
+- Commit da migração falha antes da confirmação: rollback explícito dos dois ALTERs, dado preservado e retry.
+- KeyboardInterrupt após ALTER notas em esquema parcialmente migrado: desfaz apenas a alteração desta tentativa, preserva coluna preexistente e seu valor, propagando a mesma exceção.
+- Duas inicializações completas, conexões independentes por thread, sincronizadas na entrada da migração: duas tentativas de BEGIN, inspeções sob transação e somente um ALTER por coluna; reabertura e sequência preservadas.
+Mantém a regressão protegida de segundo ALTER, testes de estoque, barreira, backup e preflight, e o mock PostgreSQL existente (agora verifica ausência de BEGIN IMMEDIATE). A matriz .github/workflows/sqlite-barreira-ci.yml é acionada pelas alterações já cobertas; nenhuma modificação de workflow.
+Validação esperada: Python 3.12, Windows/Ubuntu, seis módulos offline existentes, sem dependências extras. Resultado do HEAD deve ser confirmado pelos logs de CI; nenhuma aprovação local de suíte completa é alegada.
+## Limites e próximo passo
+_criar_tabelas ainda tem seu commit separado; a atomicidade aqui cobre somente a atualização das colunas de eventos, não todo o bootstrap (S02). O caminho padrão continua sem a barreira cooperativa obrigatória (S05); o teste concorre após o bootstrap, não prova exclusividade global nem mudança de journal sob contenção. Não verifica restrições ausentes, corrupção, dados históricos, clientes externos ou falha física de disco. Sem reparo destrutivo, sem migração real, sem autorização de restauração/produção. Próxima etapa SEG-03B.2: diagnóstico de esquema e contrato de bootstrap.
