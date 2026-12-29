@@ -1,4 +1,4 @@
-name: K70-U1 H2A - Insumos de homologacao
+name: K70-U1 H2A e H2B - Homologacao sintetica
 
 on:
   pull_request:
@@ -15,6 +15,7 @@ on:
       - "src/core/versao.py"
       - "src/main_qt.py"
       - "docs/homologacao-k70-u1-h2a.md"
+      - "docs/homologacao-k70-u1-h2b.md"
       - ".github/workflows/homologacao-k70-u1-ci.yml"
   push:
     branches: [main]
@@ -30,6 +31,7 @@ on:
       - "src/core/versao.py"
       - "src/main_qt.py"
       - "docs/homologacao-k70-u1-h2a.md"
+      - "docs/homologacao-k70-u1-h2b.md"
       - ".github/workflows/homologacao-k70-u1-ci.yml"
 
 permissions:
@@ -81,3 +83,31 @@ jobs:
           subprocess.run([str(python), "-B", "-W", "error::ResourceWarning",
                           "-m", "unittest", "-v", "tests.unit.test_homologacao_k70_u1"],
                          check=True, timeout=120, env=env)
+
+  h2b:
+    name: H2B (Windows, build e inventario sem execucao)
+    needs: h2a
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONNOUSERSITE: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout sem credenciais persistidas
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: CPython 3.12 x64
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+          check-latest: false
+      - name: Construir e inventariar somente fixtures
+        shell: pwsh
+        run: |
+          python -I -B tools/homologacao_k70_u1/construir_ci.py
+          if ($LASTEXITCODE -ne 0) { throw "H2B falhou" }
