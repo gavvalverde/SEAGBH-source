@@ -172,27 +172,30 @@ class CriarEventoDialog(QDialog):
         if not self._equipamentos:
             QMessageBox.warning(self, "Aviso", "Adicione pelo menos um equipamento!")
             return
+        sqlite = self.db.backend == "sqlite"
         try:
             ids = [e[0] for e in self._equipamentos]
+            opcoes = {"auditar": True} if sqlite else {}
             evento_id = self.db.criar_evento(
                 self._nome, self._local, self._resp,
-                self._inicio, self._fim, ids, self._conteudo_notas,
+                self._inicio, self._fim, ids, self._conteudo_notas, **opcoes,
             )
         except (ErroMovimentacao, ErroPeriodoEvento) as erro:
             QMessageBox.warning(self, "Evento não criado", str(erro))
             return
-        except Exception as e:
-            QMessageBox.critical(self, "Erro", f"Falha ao criar evento: {e}")
+        except Exception:
+            QMessageBox.critical(self, "Erro", "Não foi possível confirmar a criação do evento. Consulte a lista antes de repetir.")
             return
 
-        try:
-            self.db.registrar_auditoria("eventos", evento_id, "CRIAÇÃO",
-                                        f"{self._nome} | {len(ids)} equips")
-        except Exception:
-            QMessageBox.warning(
-                self, "Evento criado",
-                "O evento foi criado, mas não foi possível confirmar o registro na auditoria.",
-            )
+        if not sqlite:
+            try:
+                self.db.registrar_auditoria("eventos", evento_id, "CRIAÇÃO",
+                                            f"{self._nome} | {len(ids)} equips")
+            except Exception:
+                QMessageBox.warning(
+                    self, "Evento criado",
+                    "O evento foi criado, mas não foi possível confirmar o registro na auditoria.",
+                )
         self.accept()
 
     # ── Bloco de notas ────────────────────────────────────────────────────

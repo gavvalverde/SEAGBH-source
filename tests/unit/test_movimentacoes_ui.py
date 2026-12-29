@@ -44,6 +44,147 @@ class MovimentacoesUiTest(unittest.TestCase):
         QTest.keyClicks(campo, codigo)
         QTest.keyClick(campo, Qt.Key.Key_Return)
 
+
+    def _auditoria_ui(self, operacao, fase):
+        db = self._banco_cadastro()
+        item = db.obter_id_por_codigo("007")
+        antes = db.obter_equipamento(item)
+        if fase == "auditoria":
+            db.cursor.execute("""
+                CREATE TRIGGER falha_auditoria_ui BEFORE INSERT ON auditoria
+                BEGIN SELECT RAISE(ABORT, 'falha sintética de auditoria'); END
+            """)
+            db.conn.commit()
+        aba = self._mostrar(TabEquipamentos(db))
+        aba.entry_codigo.setText("NOVO")
+        aba.entry_nome.setText("Novo")
+        alvo = None
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            erro = stack.enter_context(patch.object(QMessageBox, "critical"))
+            aviso = stack.enter_context(patch.object(QMessageBox, "warning"))
+            info = stack.enter_context(patch.object(QMessageBox, "information"))
+            separada = stack.enter_context(patch.object(db, "registrar_auditoria", side_effect=AssertionError("auditoria separada")))
+            if fase == "refresh":
+                stack.enter_context(patch.object(aba, "listar_todos", side_effect=OSError("refresh sintético")))
+                stack.enter_context(patch.object(aba, "atualizar_disponibilidade", side_effect=OSError("refresh sintético")))
+            if operacao == "cadastro":
+                aba._on_cadastrar()
+                alvo = db.obter_id_por_codigo("NOVO")
+                if fase == "auditoria":
+                    self.assertEqual(aba.entry_codigo.text(), "NOVO")
+                    self.assertIsNone(alvo)
+                else:
+                    self.assertEqual(aba.entry_codigo.text(), "")
+                    self.assertIsNotNone(alvo)
+            elif operacao == "edicao":
+                dlg = stack.enter_context(patch("ui.tab_equipamentos._EditarEquipDialog")).return_value
+                dlg.exec.return_value = QDialog.DialogCode.Accepted
+                dlg.nome, dlg.descricao, dlg.localizacao = "Editado", "", "Outro"
+                aba._editar_cadastro(item)
+                alvo = item
+                self.assertEqual(db.obter_equipamento(item)[2], antes[2] if fase == "auditoria" else "Editado")
+            elif operacao == "exclusao":
+                stack.enter_context(patch.object(aba, "_linha_selecionada", return_value=item))
+                stack.enter_context(patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes))
+                stack.enter_context(patch("ui.tab_equipamentos.QInputDialog.getText", return_value=("2025", True)))
+                aba._on_remover()
+                alvo = item
+                self.assertEqual(db.obter_equipamento(item), antes if fase == "auditoria" else None)
+            else:
+                dlg = self._mostrar(CriarEventoDialog(db, "Evento", "Local", "Equipe", "01/08/2026", "02/08/2026"))
+                dlg._equipamentos = [(item, "007", "Equipamento 007")]
+                dlg._finalizar()
+                eventos = db.listar_eventos()
+                if fase == "auditoria":
+                    self.assertEqual(eventos, [])
+                    self.assertNotEqual(dlg.result(), QDialog.DialogCode.Accepted.value)
+                    self.assertIsNone(db.localizar_equipamento("007"))
+                else:
+                    self.assertEqual(len(eventos), 1)
+                    alvo = eventos[0][0]
+                    self.assertEqual(dlg.result(), QDialog.DialogCode.Accepted.value)
+                    self.assertEqual(db.contar_pendentes(alvo), 1)
+            separada.assert_not_called()
+            if fase == "auditoria":
+                erro.assert_called_once()
+                aviso.assert_not_called()
+                info.assert_not_called()
+                self.assertEqual(db.listar_auditoria(), [])
+            else:
+                erro.assert_not_called()
+                auditoria = db.listar_auditoria()
+                self.assertEqual(len(auditoria), 1)
+                tabela, acao = {
+                    "cadastro": ("equipamentos", "CADASTRO"),
+                    "edicao": ("equipamentos", "EDIÇÃO"),
+                    "exclusao": ("equipamentos", "EXCLUSÃO"),
+                    "evento": ("eventos", "CRIAÇÃO"),
+                }[operacao]
+                self.assertEqual(auditoria[0][1:4], (tabela, alvo, acao))
+                if fase == "refresh":
+                    aviso.assert_called_once()
+                    self.assertIn("atualizar", aviso.call_args.args[2])
+                    info.assert_not_called()
+
+    def test_auditoria_ui_sqlite_sucesso_sem_duplicidade(self):
+        for operacao in ("cadastro", "edicao", "exclusao", "evento"):
+            with self.subTest(operacao=operacao):
+                self._auditoria_ui(operacao, "sucesso")
+
+    def test_auditoria_ui_sqlite_falha_reverte_negocio(self):
+        for operacao in ("cadastro", "edicao", "exclusao", "evento"):
+            with self.subTest(operacao=operacao):
+                self._auditoria_ui(operacao, "auditoria")
+
+    def test_auditoria_ui_refresh_falho_nao_invalida_escrita(self):
+        for operacao in ("cadastro", "edicao", "exclusao"):
+            with self.subTest(operacao=operacao):
+                self._auditoria_ui(operacao, "refresh")
+
+    def test_auditoria_ui_evento_refresh_falho_limpa_formulario(self):
+        db = self._banco_cadastro()
+        aba = self._mostrar(TabEventos(db))
+        for campo, valor in ((aba.entry_nome, "Evento"), (aba.entry_local, "Galpão"),
+                              (aba.entry_resp, "Equipe"), (aba.entry_inicio, "01/08/2026"),
+                              (aba.entry_fim, "02/08/2026")):
+            campo.setText(valor)
+        def confirmar():
+            dlg = self.app.activeModalWidget()
+            dlg._equipamentos = [(db.obter_id_por_codigo("007"), "007", "Equipamento 007")]
+            dlg._finalizar()
+            if dlg.result() != QDialog.DialogCode.Accepted.value:
+                dlg.reject()
+        QTimer.singleShot(0, confirmar)
+        with patch.object(aba, "atualizar_lista", side_effect=OSError("refresh sintético")), \
+             patch.object(QMessageBox, "warning") as aviso, \
+             patch.object(QMessageBox, "critical") as erro:
+            aba._on_criar()
+        erro.assert_not_called()
+        aviso.assert_called_once()
+        self.assertEqual(aviso.call_args.args[1], "Evento criado")
+        self.assertEqual(aba.entry_nome.text(), "")
+        self.assertEqual(len(db.listar_eventos()), 1)
+        self.assertEqual(len(db.listar_auditoria()), 1)
+
+    def test_auditoria_ui_postgres_preserva_chamada_separada_e_aviso(self):
+        db = Mock()
+        db.backend = "postgres"
+        db.listar_equipamentos_disponiveis.return_value = []
+        db.listar_equipamentos.return_value = []
+        db.registrar_auditoria.side_effect = OSError("auditoria sintética")
+        aba = self._mostrar(TabEquipamentos(db))
+        aba.entry_codigo.setText("EQ")
+        aba.entry_nome.setText("Mesa")
+        with patch.object(QMessageBox, "warning") as aviso, patch.object(QMessageBox, "critical") as erro:
+            aba._on_cadastrar()
+        db.cadastrar_equipamento.assert_called_once_with("EQ", "Mesa", "", "")
+        db.registrar_auditoria.assert_called_once_with("equipamentos", 0, "CADASTRO", "EQ | Mesa")
+        erro.assert_not_called()
+        aviso.assert_called_once()
+        self.assertEqual(aviso.call_args.args[1], "Equipamento cadastrado")
+        self.assertEqual(aba.entry_codigo.text(), "")
+
     def test_ultimo_retorno_consulta_codigo_exato_e_usa_fechamento_do_banco(self):
         db = Mock()
         db.pendentes_retorno.return_value = [("007", "Equipamento")]
