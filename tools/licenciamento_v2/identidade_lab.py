@@ -113,3 +113,13 @@ class IdentidadeInstalacaoLab:
         except (ValueError, RecursionError):
             raise p.Recusa("desafio_invalido") from None
         return self._carregar(esperado).sign(desafio.mensagem)
+
+    def assinar_pedido_referencia(self, pedido, *, empresa, licenca, ativacao, esperado):
+        """Domínio dedicado à consulta E.2a, sem assinatura de bytes arbitrários."""
+        from tools.licenciamento_v2.referencia_lab import PedidoReferencia
+
+        p._exigir(type(pedido) is PedidoReferencia and pedido.autoridade == self.autoridade
+                  and pedido.dispositivo == self.dispositivo and pedido.empresa == empresa
+                  and pedido.licenca == licenca and pedido.ativacao == ativacao
+                  and pedido.posse_sha256 == esperado, "pedido_divergente")
+        return self._carregar(esperado).sign(pedido.mensagem())
