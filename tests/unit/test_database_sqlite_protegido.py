@@ -101,6 +101,115 @@ class DatabaseSQLiteProtegidoTests(unittest.TestCase):
     def criar_evento(self, db, itens=()):
         return db.criar_evento("Evento", "Sala", "Equipe", "01/01/2000", "02/01/2000", itens)
 
+
+    def _exercitar_escritas_simples(self, fase):
+        """Cada método e rota usa banco isolado e falha real após execute/antes de commit."""
+        for rota in ("padrao", "protegido"):
+            for operacao in ("cadastro", "edicao", "notas", "auditoria", "evento"):
+                with self.subTest(rota=rota, operacao=operacao, fase=fase):
+                    self.banco = self.banco.with_name(f"{rota}-{operacao}-{fase}.db")
+                    falha = KeyboardInterrupt("interrupção sintética") if fase == "interrupcao" else sqlite3.OperationalError("escrita sintética")
+                    class Cursor(sqlite3.Cursor):
+                        def execute(self, sql, parametros=()):
+                            resultado = super().execute(sql, parametros)
+                            if self.connection.armada and fase in ("execute", "interrupcao") and sql.lstrip().startswith(("INSERT", "UPDATE")):
+                                raise falha
+                            return resultado
+                    class Conexao(sqlite3.Connection):
+                        armada = False
+                        def cursor(self):
+                            return super().cursor(factory=Cursor)
+                        def commit(self):
+                            if self.armada and fase == "commit":
+                                raise falha
+                            return super().commit()
+                    fabrica = self.injetar_conexao_padrao if rota == "padrao" else self.injetar_conexao
+                    abrir = self.abrir_padrao if rota == "padrao" else self.abrir
+                    with fabrica(Conexao):
+                        db = abrir()
+                    db.cadastrar_equipamento("BASE", "Original", "", "Sala")
+                    item = db.obter_id_por_codigo("BASE")
+                    evento = self.criar_evento(db)
+                    def estado():
+                        return tuple(self.query_externa("SELECT * FROM " + tabela + " ORDER BY id")
+                                     for tabela in ("equipamentos", "eventos", "auditoria"))
+                    antes = estado()
+                    chamadas = {
+                        "cadastro": lambda: db.cadastrar_equipamento("NOVO", "Novo", "", ""),
+                        "edicao": lambda: db.editar_equipamento(item, "Editado", "", ""),
+                        "notas": lambda: db.salvar_notas(evento, "Nova nota"),
+                        "auditoria": lambda: db.registrar_auditoria("eventos", evento, "alterar"),
+                        "evento": lambda: db.atualizar_evento(evento, "Editado", "Outra", "Equipe", "01/01/2000", "02/01/2000"),
+                    }
+                    if fase == "residual":
+                        db.cursor.execute("INSERT INTO equipamentos(codigo_barras,nome,data_cadastro) VALUES ('RESIDUAL','Pendente','01/01/2000')")
+                        with self.assertRaises(sqlite3.Error):
+                            chamadas[operacao]()
+                    else:
+                        Conexao.armada = True
+                        try:
+                            with self.assertRaises(type(falha)) as capturada:
+                                chamadas[operacao]()
+                            self.assertIs(capturada.exception, falha)
+                        finally:
+                            Conexao.armada = False
+                    self.assertEqual(estado(), antes)
+                    self.assertIsNone(db.obter_id_por_codigo("RESIDUAL"))
+                    # Uma operação posterior não pode confirmar a escrita falha.
+                    db.cadastrar_equipamento("POSTERIOR", "Posterior", "", "")
+                    self.assertEqual(self.query_externa("SELECT codigo_barras FROM equipamentos ORDER BY id"),
+                                     [("BASE",), ("POSTERIOR",)])
+                    self.assertEqual(self.query_externa("SELECT * FROM eventos ORDER BY id"), antes[1])
+                    self.assertEqual(self.query_externa("SELECT * FROM auditoria ORDER BY id"), antes[2])
+                    self.assertEqual(self.query_externa("SELECT * FROM equipamentos WHERE codigo_barras='BASE'"), antes[0])
+                    # Retry explícito da mesma ação após recuperação.
+                    chamadas[operacao]()
+                    db.fechar()
+
+    def test_escritas_simples_falha_apos_execute(self):
+        self._exercitar_escritas_simples("execute")
+
+    def test_escritas_simples_interrupcao_apos_execute(self):
+        self._exercitar_escritas_simples("interrupcao")
+
+    def test_escritas_simples_commit_falho_nao_vaza_para_proxima_operacao(self):
+        self._exercitar_escritas_simples("commit")
+
+    def test_escritas_simples_recusam_e_revertem_transacao_residual(self):
+        self._exercitar_escritas_simples("residual")
+
+    def test_escritas_simples_padrao_rollback_e_close_falhos_bloqueiam_acesso(self):
+        class Conexao(sqlite3.Connection):
+            armada = False
+            def commit(self):
+                if self.armada:
+                    raise sqlite3.OperationalError("commit sintético")
+                return super().commit()
+            def rollback(self):
+                if self.armada:
+                    raise sqlite3.OperationalError("rollback sintético")
+                return super().rollback()
+            def close(self):
+                if self.armada:
+                    raise sqlite3.OperationalError("close sintético")
+                return super().close()
+        with self.injetar_conexao_padrao(Conexao):
+            db = self.abrir_padrao()
+        Conexao.armada = True
+        try:
+            with self.assertRaisesRegex(sqlite3.OperationalError, "commit sintético") as capturada:
+                db.cadastrar_equipamento("FALHOU", "Pendente", "", "")
+            self.assertTrue(any("Rollback falhou" in nota for nota in capturada.exception.__notes__))
+            self.assertTrue(any("Fechamento pendente" in nota for nota in capturada.exception.__notes__))
+            self.assertIs(db.conn, database._ACESSO_LEGADO_BLOQUEADO)
+            with self.assertRaisesRegex(RuntimeError, "Conexão indisponível"):
+                db.registrar_auditoria("equipamentos", 1, "alterar")
+        finally:
+            Conexao.armada = False
+        db.fechar_para_gui()
+        self.assertEqual(self.query_externa("SELECT id FROM equipamentos"), [])
+        self.assertEqual(self.query_externa("SELECT id FROM auditoria"), [])
+
     def test_novo_com_pragmas_crud_e_ids_sem_configuracao_pessoal(self):
         with patch.object(database, "_load_env_file") as carregar, \
              patch.object(database, "get_db_path") as caminho:
@@ -623,6 +732,32 @@ class DatabaseSQLiteProtegidoTests(unittest.TestCase):
 
 
 class DatabasePostgresTests(unittest.TestCase):
+    def test_escritas_simples_postgres_preservam_sql_commit_e_recuperacao(self):
+        db = database.Database.__new__(database.Database)
+        db.backend = "postgres"
+        db._sqlite_protegido = False
+        db.conn = Mock()
+        bruto = Mock()
+        db.cursor = database._CompatCursor(bruto, "postgres")
+        acoes = (
+            lambda: db.cadastrar_equipamento("EQ", "Mesa", "", ""),
+            lambda: db.editar_equipamento(1, "Mesa", "", ""),
+            lambda: db.salvar_notas(1, "Nota"),
+            lambda: db.registrar_auditoria("eventos", 1, "alterar"),
+            lambda: db.atualizar_evento(1, "Evento", "Sala", "Equipe", "01/01/2000", "02/01/2000"),
+        )
+        for acao in acoes:
+            acao()
+        self.assertEqual(db.conn.commit.call_count, 5)
+        self.assertEqual(bruto.execute.call_count, 5)
+        self.assertTrue(all("%s" in chamada.args[0] for chamada in bruto.execute.call_args_list))
+        bruto.execute.side_effect = RuntimeError("falha PostgreSQL sintética")
+        for acao in acoes:
+            with self.assertRaisesRegex(RuntimeError, "falha PostgreSQL sintética"):
+                acao()
+        db.conn.rollback.assert_called_once_with()
+        self.assertEqual(db.conn.commit.call_count, 5)
+
     def test_caminho_padrao_preserva_ddl_placeholders_id_transacao_e_fechamento(self):
         driver = Mock()
         conexao = driver.connect.return_value
