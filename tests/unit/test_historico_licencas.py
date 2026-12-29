@@ -263,3 +263,58 @@ modulo.HistoricoLicencas(Path(sys.argv[1])).migrar_fixtures(
             self.historico.ler_ativos()
         self.assertFalse((self.pasta / "originais.sqlite3").exists())
         self.assertEqual(self.migrar().ativos, 1)
+
+    def test_journal_inseguro_recusa_acesso_antes_de_abrir_sqlite(self):
+        self.migrar()
+        for nome in ("historico.sqlite3-journal", "originais.sqlite3-journal"):
+            with self.subTest(nome=nome):
+                caminho = self.pasta / nome
+                caminho.write_bytes(b"journal sintetico")
+                try:
+                    if os.name == "nt":
+                        subprocess.run(["icacls", str(caminho), "/grant", "*S-1-1-0:(R)"],
+                                       check=True, capture_output=True, timeout=10)
+                    else:
+                        caminho.chmod(0o644)
+                    with patch.object(modulo.sqlite3, "connect") as conectar:
+                        self.assert_erro("permissoes_inseguras", self.historico.ler_ativos)
+                        conectar.assert_not_called()
+                    self.assertEqual(caminho.read_bytes(), b"journal sintetico")
+                finally:
+                    caminho.unlink()
+        self.assertEqual(self.historico.ler_ativos(), [self.ativo])
+
+    def test_wal_ou_shm_privado_recusa_modo_incompativel(self):
+        self.migrar()
+        for banco in ("historico.sqlite3", "originais.sqlite3"):
+            for sufixo in ("-wal", "-shm"):
+                with self.subTest(banco=banco, sufixo=sufixo):
+                    caminho = self.pasta / (banco + sufixo)
+                    fd = os.open(caminho, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    os.close(fd)
+                    try:
+                        with patch.object(modulo.sqlite3, "connect") as conectar:
+                            self.assert_erro("modo_sqlite_incompativel", self.historico.ler_ativos)
+                            conectar.assert_not_called()
+                    finally:
+                        caminho.unlink()
+        self.assertEqual(self.historico.ler_ativos(), [self.ativo])
+
+    def test_ancestral_com_controle_de_terceiros_recusa_acesso(self):
+        self.migrar()
+        if os.name == "nt":
+            subprocess.run(["icacls", str(self.raiz), "/grant", "*S-1-1-0:(DC)"],
+                           check=True, capture_output=True, timeout=10)
+        else:
+            self.raiz.chmod(0o777)
+        try:
+            with patch.object(modulo.sqlite3, "connect") as conectar:
+                self.assert_erro("permissoes_inseguras", self.historico.ler_ativos)
+                conectar.assert_not_called()
+        finally:
+            if os.name == "nt":
+                subprocess.run(["icacls", str(self.raiz), "/remove:g", "*S-1-1-0"],
+                               check=True, capture_output=True, timeout=10)
+            else:
+                self.raiz.chmod(0o700)
+        self.assertEqual(self.historico.ler_ativos(), [self.ativo])
