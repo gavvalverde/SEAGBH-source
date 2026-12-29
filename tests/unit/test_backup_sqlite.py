@@ -757,6 +757,193 @@ class BackupSQLite(unittest.TestCase):
                 self.criar(**kwargs)
         self.assertEqual(list(self.pasta.iterdir()), [])
 
+
+    def _gerenciado_semantico(self, indice, *, dados="", ddl=None):
+        origem = self._artefato_semantico("origem-sem-" + str(indice), ddl=ddl, dados=dados)
+        nome = f"seagbh-sqlite-v1-20260101T0000{indice:02d}000000Z-{indice:032x}.db"
+        destino = self.pasta / nome
+        origem.rename(destino)
+        return destino
+
+    def _reter_semantica(self, manter=1):
+        return servico.aplicar_retencao(backend="sqlite", pasta=self.pasta,
+                                        manter=manter, retencao_semantica=True)
+
+    def test_retencao_semantica_separa_excedentes_e_preserva_resgates(self):
+        bons = [self._gerenciado_semantico(i) for i in (1, 3, 5)]
+        legados = (DDL.split("CREATE TABLE futuro")[0]
+                   .replace("local_evento TEXT,", "local_evento TEXT NOT NULL,")
+                   .replace("REFERENCES eventos(id),", "REFERENCES eventos(id) ON DELETE CASCADE,")
+                   .replace("equipamento_id INTEGER NOT NULL REFERENCES equipamentos(id),\n data_movimentacao",
+                            "equipamento_id INTEGER NOT NULL REFERENCES equipamentos(id) ON DELETE CASCADE,\n data_movimentacao"))
+        preservados = [
+            self._gerenciado_semantico(2, dados="PRAGMA user_version=99;"),
+            self._gerenciado_semantico(4, dados="INSERT INTO movimentacoes VALUES(1,1,1,'D','retorno');"),
+            self._gerenciado_semantico(6, dados="CREATE TABLE extra(id INTEGER);"),
+            self._gerenciado_semantico(7, dados="INSERT INTO movimentacoes VALUES(1,1,1,'D',NULL);"),
+            self._gerenciado_semantico(8, ddl=legados, dados="ALTER TABLE eventos DROP COLUMN notas;"),
+            self._gerenciado_semantico(9, ddl=DDL.split("CREATE TABLE futuro")[0]),
+        ]
+        resgate = self.pasta / "resgate.db"
+        resgate.write_bytes(b"resgate fora do catalogo")
+        invalido = self.pasta / ("seagbh-sqlite-v1-20260101T000010000000Z-" + "0" * 32 + ".db")
+        invalido.write_bytes(b"invalido")
+        antes = {p: sha(p) for p in [*preservados, resgate, invalido, *bons]}
+        resultado = self._reter_semantica(manter=2)
+        self.assertTrue(resultado.semantica)
+        self.assertEqual(resultado.removidos, (bons[0],))
+        self.assertEqual(resultado.validos_preservados, 2)
+        self.assertEqual(resultado.preservados_semantica, len(preservados))
+        self.assertGreaterEqual(resultado.ignorados, len(preservados) + 2)
+        self.assertIn("candidato_semantico_nao_elegivel_preservado", resultado.avisos)
+        self.assertIn("candidato_nao_validado_preservado", resultado.avisos)
+        for p in [*preservados, resgate, invalido, *bons[1:]]:
+            self.assertEqual(sha(p), antes[p])
+        self.assertFalse(bons[0].exists())
+        self.assert_sem_staging()
+
+    def test_retencao_semantica_sem_elegiveis_e_com_ultimo_elegivel(self):
+        ruins = [self._gerenciado_semantico(i, dados="PRAGMA user_version=99;") for i in (1, 2)]
+        resultado = self._reter_semantica()
+        self.assertEqual(resultado.removidos, ())
+        self.assertEqual(resultado.validos_preservados, 0)
+        self.assertEqual(resultado.preservados_semantica, 2)
+        unico = self._gerenciado_semantico(3)
+        antes = {p: sha(p) for p in [*ruins, unico]}
+        resultado = self._reter_semantica()
+        self.assertEqual(resultado.removidos, ())
+        self.assertEqual(resultado.validos_preservados, 1)
+        self.assertEqual({p: sha(p) for p in antes}, antes)
+
+    def test_retencao_semantica_publicacao_preserva_novo_nao_elegivel(self):
+        anterior = self._gerenciado_semantico(1)
+        antes = sha(anterior)
+        novo = self.criar(manter=1, retencao_semantica=True)
+        self.assertTrue(novo.caminho.is_file())
+        self.assertIsNone(novo.validacao.diagnostico_semantico)
+        self.assertEqual(novo.retencao.removidos, ())
+        self.assertEqual(novo.retencao.validos_preservados, 1)
+        self.assertEqual(novo.retencao.preservados_semantica, 1)
+        self.assertEqual(sha(anterior), antes)
+        self.assert_sem_staging()
+
+    def test_retencao_semantica_protege_novo_elegivel_em_empate(self):
+        origem = self._artefato_semantico("nova-origem")
+        instante = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with patch.object(servico, "datetime", wraps=datetime) as relogio, \
+                patch.object(servico, "uuid4", side_effect=[UUID(int=3), UUID(int=2), UUID(int=1)]):
+            relogio.now.return_value = instante
+            args = dict(backend="sqlite", origem=origem, pasta=self.pasta)
+            anteriores = [servico.criar_backup(**args, manter=None) for _ in range(2)]
+            novo = servico.criar_backup(**args, manter=1, retencao_semantica=True)
+        self.assertLess(novo.caminho.name, min(r.caminho.name for r in anteriores))
+        self.assertEqual(set(novo.retencao.removidos), {r.caminho for r in anteriores})
+        self.assertEqual(novo.retencao.validos_preservados, 1)
+        self.assertEqual(sha(novo.caminho), novo.sha256)
+
+    def test_retencao_semantica_falha_diagnostico_preserva_artefato(self):
+        a, b, c = [self._gerenciado_semantico(i) for i in (1, 2, 3)]
+        antes = sha(a)
+        real = servico._validar
+        def validar(caminho, controle, **kwargs):
+            if caminho == a:
+                self.assertTrue(kwargs["diagnosticar_semantica"])
+                raise servico.ErroBackup("validacao", "diagnostico_semantico_falhou")
+            return real(caminho, controle, **kwargs)
+        with patch.object(servico, "_validar", side_effect=validar):
+            resultado = self._reter_semantica()
+        self.assertEqual(resultado.removidos, (b,))
+        self.assertEqual(resultado.validos_preservados, 1)
+        self.assertEqual(sha(a), antes)
+        self.assertTrue(c.exists())
+        self.assertIn("candidato_nao_validado_preservado", resultado.avisos)
+
+    def test_retencao_semantica_revalidacao_impede_exclusao(self):
+        for indice, modo in enumerate(("hash", "diagnostico", "ausente"), start=1):
+            with self.subTest(modo=modo):
+                a, b = [self._gerenciado_semantico(i) for i in (indice * 10, indice * 10 + 1)]
+                antes = sha(a)
+                chamadas = 0
+                real = servico._validar
+                def validar(caminho, controle, **kwargs):
+                    nonlocal chamadas
+                    atual = real(caminho, controle, **kwargs)
+                    if caminho == a:
+                        chamadas += 1
+                        if chamadas == 2:
+                            if modo == "hash":
+                                with closing(sqlite3.connect(a)) as conn:
+                                    conn.execute("UPDATE equipamentos SET nome='Alterado'")
+                                    conn.commit()
+                                return real(caminho, controle, **kwargs)
+                            if modo == "diagnostico":
+                                diag = servico.replace(atual.diagnostico_semantico,
+                                                       achados_negocio=("ocupacao_simultanea",))
+                                return servico.replace(atual, diagnostico_semantico=diag)
+                            return servico.replace(atual, diagnostico_semantico=None)
+                    return atual
+                with patch.object(servico, "_validar", side_effect=validar):
+                    resultado = self._reter_semantica()
+                self.assertEqual(chamadas, 2)
+                self.assertEqual(resultado.removidos, ())
+                codigo = ("candidato_alterado" if modo == "hash"
+                          else "candidato_semantico_nao_reconfirmado")
+                self.assertIn("retencao_incompleta:" + codigo, resultado.avisos)
+                self.assertTrue(a.exists())
+                self.assertTrue(b.exists())
+                if modo != "hash":
+                    self.assertEqual(sha(a), antes)
+                else:
+                    self.assertNotEqual(sha(a), antes)
+                a.unlink()
+                b.unlink()
+
+    def test_retencao_semantica_prazo_na_triagem_nao_exclui(self):
+        arquivos = [self._gerenciado_semantico(i) for i in (1, 2, 3)]
+        antes = {p: sha(p) for p in arquivos}
+        real = servico._validar
+        def validar(caminho, controle, **kwargs):
+            if caminho == arquivos[-1]:
+                raise servico.ErroBackup("validacao", "prazo_excedido")
+            return real(caminho, controle, **kwargs)
+        with patch.object(servico, "_validar", side_effect=validar):
+            resultado = self._reter_semantica()
+        self.assertEqual(resultado.removidos, ())
+        self.assertIn("retencao_incompleta:prazo_excedido", resultado.avisos)
+        self.assertEqual({p: sha(p) for p in arquivos}, antes)
+        self.assert_sem_staging()
+
+    def test_retencao_semantica_cancelamento_pos_publicacao_preserva(self):
+        anterior = self._gerenciado_semantico(1)
+        antes = sha(anterior)
+        publicado = threading.Event()
+        sincronizar = servico._sincronizar_pasta
+        def concluir(pasta):
+            sincronizar(pasta)
+            publicado.set()
+        with patch.object(servico, "_sincronizar_pasta", side_effect=concluir):
+            novo = self.criar(manter=1, retencao_semantica=True, cancelar=publicado.is_set)
+        self.assertTrue(novo.caminho.exists())
+        self.assertEqual(novo.retencao.removidos, ())
+        self.assertIn("retencao_incompleta:cancelado", novo.retencao.avisos)
+        self.assertEqual(sha(anterior), antes)
+
+    def test_retencao_semantica_argumento_invalido_e_modo_desabilitado(self):
+        with patch.object(servico, "_caminho") as caminho:
+            for valor in (1, None, "true"):
+                with self.subTest(valor=valor):
+                    self.assert_erro("modo_retencao_semantica_invalido",
+                                     lambda: self.criar(retencao_semantica=valor))
+                    self.assert_erro("modo_retencao_semantica_invalido",
+                                     lambda: servico.aplicar_retencao(backend="sqlite",
+                                         pasta=self.pasta, retencao_semantica=valor))
+            caminho.assert_not_called()
+        with patch.object(servico, "_retencao") as reter:
+            novo = self.criar(manter=None, retencao_semantica=True)
+        reter.assert_not_called()
+        self.assertIsNone(novo.retencao)
+        self.assertTrue(novo.caminho.exists())
+
     def test_retencao_padrao_dez_ordena_por_criacao_nao_mtime(self):
         inicio = datetime(2026, 1, 1, tzinfo=timezone.utc)
         instantes = [inicio + timedelta(seconds=i) for i in range(12)]
@@ -774,6 +961,8 @@ class BackupSQLite(unittest.TestCase):
         self.assertTrue(novo.caminho.exists())
         self.assertEqual(len(novo.retencao.removidos), 2)
         self.assertEqual(novo.retencao.validos_preservados, 10)
+        self.assertFalse(novo.retencao.semantica)
+        self.assertEqual(novo.retencao.preservados_semantica, 0)
 
     def test_retencao_com_timestamps_iguais_desempata_por_nome_e_protege_novo(self):
         instante = datetime(2026, 1, 1, tzinfo=timezone.utc)

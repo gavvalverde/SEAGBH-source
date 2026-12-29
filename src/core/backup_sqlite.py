@@ -110,6 +110,10 @@ class ResultadoRetencao:
     validos_preservados: int
     ignorados: int
     avisos: tuple[str, ...] = ()
+    # No modo semântico, validos_preservados conta somente os elegíveis;
+    # preservados_semantica é subconjunto de ignorados (diagnóstico concluído).
+    semantica: bool = False
+    preservados_semantica: int = 0
 
 
 @dataclass(frozen=True)
@@ -389,12 +393,29 @@ def _sincronizar_pasta(pasta: Path) -> None:
             os.close(fd)
 
 
+def _elegivel_retencao_semantica(validacao: ValidacaoBackup) -> bool:
+    diag = validacao.diagnostico_semantico
+    return (diag is not None
+            and diag.esquema.estado is EstadoEsquema.ESTRUTURA_RECONHECIDA
+            and not diag.esquema.achados
+            and not diag.esquema.migracoes_conhecidas
+            and diag.negocio_avaliado
+            and not diag.achados_negocio)
+
+
 def _retencao(pasta: Path, manter: int, protegidos: set[Path],
-              controle: _Controle) -> ResultadoRetencao:
+              controle: _Controle, *, semantica: bool = False) -> ResultadoRetencao:
     validos: list[tuple[Path, ValidacaoBackup]] = []
     ignorados = 0
     removidos: list[Path] = []
     avisos: list[str] = []
+    preservados_semantica = 0
+
+    def validar(caminho: Path) -> ValidacaoBackup:
+        if semantica:
+            return _validar(caminho, controle, diagnosticar_semantica=True)
+        return _validar(caminho, controle)
+
     try:
         for caminho in sorted(pasta.iterdir()):
             nome = _NOME.fullmatch(caminho.name)
@@ -404,9 +425,17 @@ def _retencao(pasta: Path, manter: int, protegidos: set[Path],
             try:
                 datetime.strptime(nome[1], "%Y%m%dT%H%M%S%fZ")
                 candidato = _caminho(caminho)
-                validos.append((candidato, _validar(candidato, controle)))
+                validacao = validar(candidato)
+                if semantica and not _elegivel_retencao_semantica(validacao):
+                    ignorados += 1
+                    preservados_semantica += 1
+                    avisos.append("candidato_semantico_nao_elegivel_preservado")
+                    continue
+                validos.append((candidato, validacao))
             except (ErroBackup, ValueError) as exc:
-                if isinstance(exc, ErroBackup) and exc.codigo in {"cancelado", "prazo_excedido"}:
+                if isinstance(exc, ErroBackup) and exc.codigo in {
+                    "cancelado", "prazo_excedido", "callback_cancelamento_falhou"
+                }:
                     raise
                 ignorados += 1
                 avisos.append("candidato_nao_validado_preservado")
@@ -418,16 +447,20 @@ def _retencao(pasta: Path, manter: int, protegidos: set[Path],
                 continue
             controle.verificar("retencao")
             # Reconfere antes de apagar; pasta não pode ser adulterada externamente.
-            atual = _validar(_caminho(caminho), controle)
+            atual = validar(_caminho(caminho))
             if atual.sha256 != validacao.sha256:
                 raise ErroBackup("retencao", "candidato_alterado")
+            if semantica and (not _elegivel_retencao_semantica(atual)
+                              or atual.diagnostico_semantico != validacao.diagnostico_semantico):
+                raise ErroBackup("retencao", "candidato_semantico_nao_reconfirmado")
+            controle.verificar("retencao")
             caminho.unlink()
             removidos.append(caminho)
     except (OSError, ErroBackup) as exc:
         codigo = exc.codigo if isinstance(exc, ErroBackup) else "erro_io"
         avisos.append("retencao_incompleta:" + codigo)
     return ResultadoRetencao(tuple(removidos), len(validos) - len(removidos),
-                             ignorados, tuple(avisos))
+                             ignorados, tuple(avisos), semantica, preservados_semantica)
 
 
 def _validar_retencao(manter: int | None) -> None:
@@ -435,21 +468,31 @@ def _validar_retencao(manter: int | None) -> None:
         raise ErroBackup("argumentos", "retencao_invalida")
 
 
+def _validar_modo_retencao(retencao_semantica: bool) -> None:
+    if type(retencao_semantica) is not bool:
+        raise ErroBackup("argumentos", "modo_retencao_semantica_invalido")
+
+
 def aplicar_retencao(*, backend: str, pasta: str | Path, manter: int = 10,
-                     prazo: float = 30) -> ResultadoRetencao:
+                     prazo: float = 30, retencao_semantica: bool = False) -> ResultadoRetencao:
     """Remove somente excedentes válidos do namespace reservado, sob lock.
 
     Arquivos inválidos/desconhecidos são preservados. Falhas de limpeza retornam
     avisos, nunca uma afirmação de limpeza completa. manter deve ser >= 1.
+    retencao_semantica=True conta somente estrutura reconhecida e invariantes
+    selecionadas avaliadas sem achados. Não prova restaurabilidade. Artefatos
+    não elegíveis ficam fora do limite, que não é teto de espaço em disco.
     """
     controle = _controle(backend, prazo, None)
     _validar_retencao(manter)
+    _validar_modo_retencao(retencao_semantica)
     if manter is None:
         raise ErroBackup("argumentos", "retencao_invalida")
     avisos: list[str] = []
     try:
         with _exclusao(_caminho(pasta, diretorio=True), avisos):
-            resultado = _retencao(Path(pasta), manter, set(), controle)
+            resultado = (_retencao(Path(pasta), manter, set(), controle, semantica=True)
+                         if retencao_semantica else _retencao(Path(pasta), manter, set(), controle))
         return replace(resultado, avisos=resultado.avisos + tuple(avisos))
     except OSError as exc:
         raise ErroBackup("retencao", "erro_io", exc) from None
@@ -476,7 +519,8 @@ def criar_backup(*, backend: str, origem: str | Path, pasta: str | Path,
                  manter: int | None = 10, prazo: float = 30, paginas: int = 128,
                  cancelar: Callable[[], bool] | None = None,
                  progresso: Callable[[int, int], None] | None = None,
-                 protegido: bool = False) -> ResultadoBackup:
+                 protegido: bool = False,
+                 retencao_semantica: bool = False) -> ResultadoBackup:
     """Publica snapshot validado; manter=None desabilita retenção.
 
     Não altera dados/journal_mode da origem. Recusa origem em qualquer nível da
@@ -485,9 +529,12 @@ def criar_backup(*, backend: str, origem: str | Path, pasta: str | Path,
     O chamador deve apresentar esses avisos (inclusive limpeza/retencão).
     protegido=True reserva a origem cooperativa antes do catálogo. Uma falha
     de fechamento interrompe a publicação e exige repetir a limpeza na mesma thread.
+    retencao_semantica=True afeta apenas a retenção após publicação, não a
+    validação básica do staging. manter=None continua desabilitando retenção.
     """
     controle = _controle(backend, prazo, cancelar)
     _validar_retencao(manter)
+    _validar_modo_retencao(retencao_semantica)
     if type(protegido) is not bool:
         raise ErroBackup("argumentos", "modo_protegido_invalido")
     if type(paginas) is not int or paginas < 1 or (progresso is not None and not callable(progresso)):
@@ -549,7 +596,9 @@ def criar_backup(*, backend: str, origem: str | Path, pasta: str | Path,
             except OSError:
                 avisos.append("sincronizacao_diretorio_nao_confirmada")
             if manter is not None and not avisos:
-                retencao = _retencao(pasta, manter, {resultado.caminho}, controle)
+                retencao = (_retencao(pasta, manter, {resultado.caminho}, controle, semantica=True)
+                            if retencao_semantica else
+                            _retencao(pasta, manter, {resultado.caminho}, controle))
                 resultado = replace(resultado, retencao=retencao)
             elif manter is not None:
                 avisos.append("retencao_nao_executada")
