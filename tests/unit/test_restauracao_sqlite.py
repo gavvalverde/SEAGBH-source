@@ -25,6 +25,13 @@ from src.core.conexao_sqlite_protegida import abrir_conexao_operacional
 from src.core.database import Database
 from tests.unit.test_backup_sqlite import DDL
 
+# Fixture de preflight com estrutura consultável e extensões desconhecidas.
+# O DDL original de backup permanece permissivo para os testes de resgate.
+DDL_PREFLIGHT = (DDL.replace("local_evento TEXT,", "local_evento TEXT NOT NULL,")
+                 .replace("REFERENCES eventos(id),", "REFERENCES eventos(id) ON DELETE CASCADE,")
+                 .replace("equipamento_id INTEGER NOT NULL REFERENCES equipamentos(id),\n data_movimentacao",
+                          "equipamento_id INTEGER NOT NULL REFERENCES equipamentos(id) ON DELETE CASCADE,\n data_movimentacao"))
+
 DDL_MINIMO = """
 CREATE TABLE equipamentos(id INTEGER PRIMARY KEY,codigo_barras TEXT,nome TEXT,data_cadastro TEXT);
 CREATE TABLE eventos(id INTEGER PRIMARY KEY,nome_evento TEXT,responsavel TEXT,data_inicio TEXT,data_fim TEXT,status TEXT);
@@ -55,7 +62,7 @@ class RestauracaoSQLite(unittest.TestCase):
         self.candidato = backup.criar_backup(backend="sqlite", origem=self.fonte,
                                              pasta=self.pasta, manter=None).caminho
 
-    def banco(self, caminho, ddl=DDL):
+    def banco(self, caminho, ddl=DDL_PREFLIGHT):
         with closing(sqlite3.connect(caminho)) as conn:
             conn.executescript(ddl)
             conn.commit()
@@ -84,10 +91,108 @@ class RestauracaoSQLite(unittest.TestCase):
         self.assertEqual(contexto.exception.codigo, codigo)
         return contexto.exception
 
+
+    def _candidato_contrato(self, nome, dados=""):
+        caminho = self.raiz / (nome + ".db")
+        with closing(sqlite3.connect(caminho)) as conn:
+            with closing(conn.cursor()) as cursor:
+                Database._criar_tabelas(SimpleNamespace(backend="sqlite", cursor=cursor, conn=conn))
+            conn.executescript("""
+                INSERT INTO equipamentos(codigo_barras,nome,data_cadastro)
+                    VALUES('EQ','Sintetico','01/01/2000');
+                INSERT INTO eventos(nome_evento,responsavel,data_inicio,data_fim)
+                    VALUES('Evento','Equipe','01/01/2000','02/01/2000');
+            """ + dados)
+            conn.commit()
+        return caminho
+
+    def test_preflight_contrato_reconhecido_sem_achados_nao_autoriza(self):
+        caminho = self._candidato_contrato("coerente", """
+            INSERT INTO movimentacoes(evento_id,equipamento_id,data_movimentacao,tipo)
+                VALUES(1,1,'01/01/2000','saida');
+        """)
+        antes = self.estado()
+        plano = self.planejar(backup=caminho)
+        diag = plano.candidato.validacao.diagnostico_semantico
+        self.assertEqual(diag.esquema.estado, servico.EstadoEsquema.ESTRUTURA_RECONHECIDA)
+        self.assertTrue(diag.negocio_avaliado)
+        self.assertEqual(diag.achados_negocio, ())
+        self.assertEqual(plano.candidato.compatibilidade, servico.Compatibilidade.NAO_COMPROVADA)
+        self.assertIn("compatibilidade_nao_comprovada", plano.impedimentos)
+        self.assertIn("exclusividade_nao_comprovada", plano.impedimentos)
+        self.assertEqual(self.estado(), antes)
+
+    def test_preflight_negocio_incompativel_sem_colunas_ausentes(self):
+        caminho = self._candidato_contrato("ocupacao", """
+            INSERT INTO movimentacoes(evento_id,equipamento_id,data_movimentacao,tipo)
+                VALUES(1,1,'01/01/2000','saida');
+            INSERT INTO manutencao(equipamento_id,data_saida,local_manutencao)
+                VALUES(1,'01/01/2000','Oficina');
+        """)
+        antes = self.estado()
+        plano = self.planejar(backup=caminho)
+        self.assertEqual(plano.estado_candidato, servico.EstadoCandidato.VALIDADO)
+        self.assertEqual(plano.candidato.colunas_ausentes, ())
+        self.assertEqual(plano.candidato.compatibilidade, servico.Compatibilidade.INCOMPATIVEL)
+        self.assertIn("ocupacao_simultanea", plano.candidato.validacao.diagnostico_semantico.achados_negocio)
+        self.assertIn("invariantes_de_negocio_violadas", plano.impedimentos)
+        self.assertNotIn("colunas_da_aplicacao_ausentes", plano.impedimentos)
+        self.assertIn("exclusividade_nao_comprovada", plano.impedimentos)
+        self.assertEqual(self.estado(), antes)
+
+    def test_preflight_fk_ausente_orfao_incompativel(self):
+        ddl = DDL_PREFLIGHT.split("CREATE TABLE futuro")[0].replace(
+            "REFERENCES eventos(id) ON DELETE CASCADE", "")
+        caminho = self.banco(self.raiz / "orfao.db", ddl)
+        with closing(sqlite3.connect(caminho)) as conn:
+            conn.executescript("""
+                INSERT INTO equipamentos VALUES(1,'EQ','Sintetico',NULL,NULL,'01/01/2000');
+                INSERT INTO movimentacoes VALUES(1,999,1,'01/01/2000','saida');
+            """)
+            conn.commit()
+        antes = self.estado()
+        plano = self.planejar(backup=caminho)
+        self.assertTrue(plano.candidato.validacao.integridade_referencial)
+        self.assertEqual(plano.candidato.compatibilidade, servico.Compatibilidade.INCOMPATIVEL)
+        diag = plano.candidato.validacao.diagnostico_semantico
+        self.assertIn("referencia_logica_invalida", {a.codigo for a in diag.esquema.achados})
+        self.assertFalse(diag.negocio_avaliado)
+        self.assertIn("contrato_estrutural_incompativel", plano.impedimentos)
+        self.assertNotIn("colunas_da_aplicacao_ausentes", plano.impedimentos)
+        self.assertEqual(self.estado(), antes)
+
+    def test_preflight_versao_desconhecida_nao_avalia_negocio(self):
+        caminho = self._candidato_contrato("versao", "PRAGMA user_version=99;")
+        antes = self.estado()
+        plano = self.planejar(backup=caminho)
+        diag = plano.candidato.validacao.diagnostico_semantico
+        self.assertEqual(diag.esquema.estado, servico.EstadoEsquema.NAO_COMPROVADO)
+        self.assertFalse(diag.negocio_avaliado)
+        self.assertIn("invariantes_de_negocio_nao_avaliadas", plano.avisos)
+        self.assertEqual(plano.candidato.compatibilidade, servico.Compatibilidade.NAO_COMPROVADA)
+        self.assertEqual(self.estado(), antes)
+
+    def test_preflight_diagnostico_ausente_ou_falho_recusa(self):
+        antes = self.estado()
+        basica = backup.validar_backup(backend="sqlite", caminho=self.candidato)
+        with patch.object(servico, "validar_backup", return_value=basica):
+            plano = self.planejar()
+        self.assertEqual(plano.estado_candidato, servico.EstadoCandidato.RECUSADO)
+        self.assertEqual(plano.falha_candidato.codigo, "diagnostico_semantico_ausente")
+        with patch.object(backup, "diagnosticar_esquema",
+                          side_effect=backup.ErroDiagnosticoEsquema("conteudo_sintetico")):
+            plano = self.planejar()
+        self.assertEqual(plano.estado_candidato, servico.EstadoCandidato.RECUSADO)
+        self.assertEqual(plano.falha_candidato.codigo, "backup_diagnostico_semantico_falhou")
+        self.assertEqual(self.estado(), antes)
+
     def test_backup_atual_reutiliza_validador_e_separa_compatibilidade(self):
         with patch.object(servico, "validar_backup", wraps=backup.validar_backup) as validar:
             resultado = self.validar()
         validar.assert_called_once()
+        self.assertIs(validar.call_args.kwargs["diagnosticar_semantica"], True)
+        self.assertIsNotNone(resultado.validacao.diagnostico_semantico)
+        self.assertFalse(resultado.validacao.diagnostico_semantico.negocio_avaliado)
         self.assertEqual(resultado.validacao.sha256, sha(self.candidato))
         self.assertEqual(resultado.validacao.tamanho, self.candidato.stat().st_size)
         self.assertTrue(resultado.validacao.integridade_fisica)
@@ -133,7 +238,7 @@ class RestauracaoSQLite(unittest.TestCase):
         self.assertEqual(resultado.compatibilidade, servico.Compatibilidade.INCOMPATIVEL)
         self.assertEqual(self.estado(), antes)
 
-    def test_auditoria_sem_usuario_mantem_integridade_e_compatibilidade_nao_comprovada(self):
+    def test_auditoria_sem_usuario_mantem_integridade_mas_viola_contrato_estrutural(self):
         with closing(sqlite3.connect(self.candidato)) as conn:
             conn.execute("ALTER TABLE auditoria DROP COLUMN usuario")
             conn.commit()
@@ -143,10 +248,11 @@ class RestauracaoSQLite(unittest.TestCase):
         self.assertTrue(resultado.validacao.integridade_referencial)
         self.assertTrue(resultado.validacao.esquema_reconhecido)
         self.assertEqual(resultado.colunas_ausentes, ())
-        self.assertEqual(resultado.compatibilidade, servico.Compatibilidade.NAO_COMPROVADA)
+        self.assertEqual(resultado.compatibilidade, servico.Compatibilidade.INCOMPATIVEL)
         plano = self.planejar()
         self.assertEqual(plano.estado_candidato, servico.EstadoCandidato.VALIDADO)
-        self.assertIn("compatibilidade_nao_comprovada", plano.impedimentos)
+        self.assertIn("contrato_estrutural_incompativel", plano.impedimentos)
+        self.assertIn("compatibilidade_incompativel", plano.impedimentos)
         self.assertNotIn("colunas_da_aplicacao_ausentes", plano.impedimentos)
         self.assertEqual(self.estado(), antes)
         with closing(sqlite3.connect(self.candidato)) as conn:

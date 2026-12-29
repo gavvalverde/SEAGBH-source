@@ -23,6 +23,7 @@ import time
 from urllib.parse import quote
 
 from .backup_sqlite import ErroBackup, ValidacaoBackup, validar_backup
+from .esquema_sqlite import EstadoEsquema
 
 
 __all__ = [
@@ -34,7 +35,8 @@ __all__ = [
 
 # Colunas consumidas pelo Database atual; não representam uma versão de esquema.
 # local_evento/notas são adicionadas pela inicialização legada, nunca pelo preflight.
-# auditoria.usuario está no DDL, mas não é exigida pelas operações atuais.
+# auditoria.usuario está no contrato estrutural, mas não nesta lista histórica
+# de colunas consumidas pelas operações atuais.
 _COLUNAS_APLICACAO = {
     "equipamentos": {"id", "codigo_barras", "nome", "descricao", "localizacao", "data_cadastro"},
     "eventos": {"id", "nome_evento", "local_evento", "responsavel", "data_inicio", "data_fim", "status", "notas"},
@@ -297,9 +299,9 @@ def validar_candidato_restauracao(*, backend: str, backup: str | Path,
                                  prazo: float = 30) -> CandidatoRestauracao:
     """Valida integridade/reconhecimento; não comprova compatibilidade completa.
 
-    Reutiliza validar_backup para física, FKs, esquema mínimo e independência.
-    Recusa colunas da aplicação ausentes sem executar as migrações legadas.
-    Mesmo com todas as colunas, a compatibilidade permanece não comprovada.
+    Reutiliza validar_backup com diagnóstico semântico explícito, além da
+    lista histórica de colunas consumidas. Incompatibilidades observadas são
+    impeditivas; ausência de achados não comprova compatibilidade. Não migra.
     """
     _backend(backend)
     controle = _Prazo(prazo)
@@ -308,7 +310,11 @@ def validar_candidato_restauracao(*, backend: str, backup: str | Path,
         antes = _arquivo(caminho)
         _sem_auxiliares(caminho)
         hash_antes = _hash(caminho, antes, controle)
-        validacao = validar_backup(backend=backend, caminho=caminho, prazo=controle.restante())
+        validacao = validar_backup(backend=backend, caminho=caminho,
+                                    prazo=controle.restante(), diagnosticar_semantica=True)
+        semantica = validacao.diagnostico_semantico
+        if semantica is None:
+            raise ErroRestauracao("candidato", "diagnostico_semantico_ausente")
         if _arquivo(caminho) != antes or validacao.sha256 != hash_antes:
             raise ErroRestauracao("candidato", "arquivo_alterado")
         _sem_auxiliares(caminho)
@@ -323,8 +329,19 @@ def validar_candidato_restauracao(*, backend: str, backup: str | Path,
                    else ("compatibilidade_completa_nao_comprovada",))
         if adicionais:
             avisos += ("tabelas_adicionais_nao_avaliadas",)
+        estrutural_incompativel = semantica.esquema.estado in (
+            EstadoEsquema.INCOMPATIVEL, EstadoEsquema.LEGADO_MIGRAVEL,
+            EstadoEsquema.VAZIO,
+        )
+        if estrutural_incompativel:
+            avisos += ("contrato_estrutural_incompativel",)
+        if semantica.achados_negocio:
+            avisos += ("invariantes_de_negocio_violadas",)
+        if not semantica.negocio_avaliado:
+            avisos += ("invariantes_de_negocio_nao_avaliadas",)
+        incompativel = bool(ausentes or estrutural_incompativel or semantica.achados_negocio)
         return CandidatoRestauracao(caminho, validacao, antes,
-            Compatibilidade.INCOMPATIVEL if ausentes else Compatibilidade.NAO_COMPROVADA,
+            Compatibilidade.INCOMPATIVEL if incompativel else Compatibilidade.NAO_COMPROVADA,
             ausentes, adicionais, avisos, datetime.now(timezone.utc))
     except ErroBackup as exc:
         raise ErroRestauracao("candidato", "backup_" + exc.codigo) from None
@@ -461,7 +478,17 @@ def planejar_restauracao(*, backend: str, backup: str | Path, destino: str | Pat
             estado = EstadoCandidato.VALIDADO
             avisos.extend(candidato.avisos)
             if candidato.compatibilidade == Compatibilidade.INCOMPATIVEL:
-                impedimentos.append("colunas_da_aplicacao_ausentes")
+                if candidato.colunas_ausentes:
+                    impedimentos.append("colunas_da_aplicacao_ausentes")
+                semantica = candidato.validacao.diagnostico_semantico
+                if semantica is not None:
+                    if semantica.esquema.estado in (EstadoEsquema.INCOMPATIVEL,
+                                                     EstadoEsquema.LEGADO_MIGRAVEL,
+                                                     EstadoEsquema.VAZIO):
+                        impedimentos.append("contrato_estrutural_incompativel")
+                    if semantica.achados_negocio:
+                        impedimentos.append("invariantes_de_negocio_violadas")
+                impedimentos.append("compatibilidade_incompativel")
             else:
                 impedimentos.append("compatibilidade_nao_comprovada")
         except ErroRestauracao as exc:

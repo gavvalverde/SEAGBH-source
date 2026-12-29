@@ -160,7 +160,9 @@ def _validar(caminho: Path, controle: _Prazo) -> str:
         backend="sqlite", backup=caminho, prazo=controle.restante()
     )
     if candidato.compatibilidade is Compatibilidade.INCOMPATIVEL:
-        raise ErroRestauracao("compatibilidade", "colunas_da_aplicacao_ausentes")
+        codigo = ("colunas_da_aplicacao_ausentes" if candidato.colunas_ausentes
+                  else "compatibilidade_incompativel")
+        raise ErroRestauracao("compatibilidade", codigo)
     with closing(_abrir_leitura(caminho)) as conn:
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA trusted_schema=OFF")
