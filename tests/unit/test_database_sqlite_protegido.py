@@ -1,6 +1,8 @@
 """Integração explícita de Database com SQLite temporário e barreira real."""
 
-from contextlib import closing
+from argparse import Namespace
+from contextlib import closing, redirect_stdout, redirect_stderr
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -10,7 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from src.core import conexao_sqlite_protegida as protegido
 from src.core import database
@@ -1109,6 +1111,145 @@ class DatabaseSQLiteProtegidoTests(unittest.TestCase):
         self.assertEqual(db.listar_eventos(), [])
         self.assertEqual(self.query_externa("SELECT id FROM movimentacoes"), [])
         self.assertIsInstance(self.criar_evento(db, [equipamento]), int)
+
+
+class MigracaoOrigemSQLiteTests(unittest.TestCase):
+    def setUp(self):
+        temporario = tempfile.TemporaryDirectory(prefix="seagbh-migracao-origem-")
+        self.addCleanup(temporario.cleanup)
+        self.addCleanup(self.assertEqual, protegido._SESSOES_ABERTAS,
+                        protegido._SESSOES_ABERTAS.copy())
+        self.banco = Path(temporario.name).resolve() / "origem #%.db"
+        from tools import migrar_sqlite_para_postgres as migracao
+        self.migracao = migracao
+        self.args = Namespace(sqlite_path=str(self.banco), pg_host="sintetico.invalid",
+                              pg_port=5432, pg_db="sintetico", pg_user="teste",
+                              pg_password="nao-real", truncate=False)
+        self.pg = MagicMock()
+        self.pg.__enter__.return_value = self.pg
+        self.pg.__exit__.return_value = False
+        self.cur = self.pg.cursor.return_value.__enter__.return_value
+        self.conectar_pg = Mock(return_value=self.pg)
+        self.addCleanup(self._verificar_livre)
+
+    def _verificar_livre(self):
+        with adquirir_manutencao(backend="sqlite", banco=self.banco, prazo=0):
+            pass
+
+    def _criar(self):
+        db = database.Database(banco_sqlite_protegido=self.banco)
+        try:
+            db.cadastrar_equipamento("A", "Mesa", "", "")
+        finally:
+            db.fechar()
+
+    def _migrar(self):
+        with redirect_stdout(StringIO()):
+            return self.migracao.migrar(self.args, conectar_postgres=self.conectar_pg)
+
+    def test_origem_explicita_sem_default(self):
+        with patch.object(self.migracao, "_load_env_file"), redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit) as erro:
+                self.migracao.parse_args([])
+            self.assertEqual(erro.exception.code, 2)
+            self.assertEqual(self.migracao.parse_args(
+                ["--sqlite-path", str(self.banco)]).sqlite_path, str(self.banco))
+        self.conectar_pg.assert_not_called()
+
+    def test_origem_ausente_e_ocupada_nao_abrem_destino(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            self._migrar()
+        self.assertFalse(self.banco.exists())
+        from src.core.barreira_sqlite import ErroBarreira
+        with adquirir_manutencao(backend="sqlite", banco=self.banco, prazo=0), \
+             patch.object(sqlite3, "connect") as conectar:
+            with self.assertRaises(ErroBarreira):
+                self._migrar()
+            conectar.assert_not_called()
+        self.conectar_pg.assert_not_called()
+
+    def test_projecao_invalida_recusada_antes_do_destino(self):
+        with closing(sqlite3.connect(self.banco)) as conn:
+            conn.execute("CREATE TABLE equipamentos (id INTEGER)")
+            conn.commit()
+        antes = self.banco.read_bytes()
+        with self.assertRaises(sqlite3.DatabaseError):
+            self._migrar()
+        self.conectar_pg.assert_not_called()
+        self.assertEqual(self.banco.read_bytes(), antes)
+
+    def test_snapshot_global_uri_ro_e_concessao_ate_fim_da_leitura(self):
+        self._criar()
+        conectar = sqlite3.connect
+        insercoes = {}
+        def inserir(sql, rows):
+            insercoes[sql] = list(rows)
+            if "INSERT INTO equipamentos " in sql:
+                # Após ler a primeira tabela, outro escritor confirma
+                # evento e equipamento. O snapshot não pode misturar versões.
+                with closing(conectar(self.banco)) as escritor:
+                    escritor.execute("INSERT INTO equipamentos "
+                                     "(codigo_barras,nome,data_cadastro) VALUES ('B','Cadeira','hoje')")
+                    escritor.execute("INSERT INTO eventos "
+                                     "(nome_evento,responsavel,data_inicio,data_fim) "
+                                     "VALUES ('Novo','Teste','01/01/2030','02/01/2030')")
+                    escritor.commit()
+                resultado = subprocess.run(
+                    [sys.executable, "-B", "-c", _SONDA, str(self.banco), "manutencao"],
+                    capture_output=True, text=True, check=True, timeout=15)
+                self.assertEqual(json.loads(resultado.stdout), "ocupado")
+        self.cur.executemany.side_effect = inserir
+        def sair(tipo, erro, tb):
+            self.assertIsNone(tipo)
+            self._verificar_livre()
+            return False
+        self.pg.__exit__.side_effect = sair
+        with patch.object(sqlite3, "connect", wraps=conectar) as abrir:
+            self.assertEqual(self._migrar(), 1)
+            self.assertEqual(abrir.call_args.args[0], self.banco.as_uri() + "?mode=ro")
+            self.assertTrue(abrir.call_args.kwargs["uri"])
+        self.assertEqual(len(insercoes), 1)
+        with closing(conectar(self.banco)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM eventos").fetchone(), (1,))
+            self.assertEqual(conn.execute("SELECT count(*) FROM equipamentos").fetchone(), (2,))
+        self.pg.__exit__.assert_called_once_with(None, None, None)
+
+    def test_falha_conexao_pg_libera_origem(self):
+        self._criar()
+        self.conectar_pg.side_effect = RuntimeError("destino indisponível")
+        with self.assertRaisesRegex(RuntimeError, "destino indisponível"):
+            self._migrar()
+        self._verificar_livre()
+
+    def test_falha_cursor_ou_carga_pg_libera_origem(self):
+        self._criar()
+        for ponto in ("cursor", "carga"):
+            with self.subTest(ponto=ponto):
+                self.pg.reset_mock()
+                self.pg.cursor.side_effect = RuntimeError("cursor") if ponto == "cursor" else None
+                self.cur.executemany.side_effect = RuntimeError("carga") if ponto == "carga" else None
+                with self.assertRaisesRegex(RuntimeError, ponto):
+                    self._migrar()
+                self.assertIs(self.pg.__exit__.call_args.args[0], RuntimeError)
+                self._verificar_livre()
+
+    def test_falha_fechamento_origem_impede_commit_normal_pg(self):
+        self._criar()
+        fechar = protegido.ConexaoSQLiteProtegida.fechar
+        pendentes = []
+        def falhar(sessao):
+            pendentes.append(sessao)
+            raise RuntimeError("fechamento pendente")
+        try:
+            with patch.object(protegido.ConexaoSQLiteProtegida, "fechar", falhar):
+                with self.assertRaisesRegex(RuntimeError, "fechamento pendente"):
+                    self._migrar()
+            self.assertIs(self.pg.__exit__.call_args.args[0], RuntimeError)
+            self.assertEqual(len(pendentes), 1)
+        finally:
+            for sessao in pendentes:
+                fechar(sessao)
+        self._verificar_livre()
 
 
 class DatabasePostgresTests(unittest.TestCase):

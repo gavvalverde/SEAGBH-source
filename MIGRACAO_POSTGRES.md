@@ -7,6 +7,8 @@
 > PostgreSQL privilegiadas ou `service_role` no aplicativo Windows. O script
 > de migração aceita `--truncate`, que pode apagar dados do destino.
 > Consulte `docs/arquitetura-multiativacao.md` antes de qualquer migração.
+> SEG-03F.3a protege somente a origem; não libera a migração operacional.
+> A política de destino, TRUNCATE, sequências e recuperação está pendente (F.3b).
 >
 
 Este projeto agora suporta dois bancos:
@@ -44,7 +46,13 @@ python tools/testar_conexao_postgres.py
 
 ## 3) Migrar dados do SQLite
 
-Com o app fechado, execute:
+Exemplo histórico de comando, **não executar contra dados reais nesta etapa**.
+O caminho SQLite é obrigatório e deve apontar para arquivo existente em volume
+local confiável; caminhos relativos explícitos são interpretados a partir do
+diretório atual, sem resolver links antes da validação da barreira.
+A origem usa concessão compartilhada, mode=ro e snapshot único; isso não
+impede clientes antigos/externos de ignorar a barreira. O app deve estar
+fechado, e o destino e o uso de --truncate exigem autorização separada:
 
 ```powershell
 python tools/migrar_sqlite_para_postgres.py --sqlite-path .\src\seaghb.db --truncate
@@ -53,7 +61,8 @@ python tools/migrar_sqlite_para_postgres.py --sqlite-path .\src\seaghb.db --trun
 O script:
 - cria o schema no PostgreSQL se necessário;
 - copia dados preservando IDs;
-- ajusta sequências (`SERIAL`) para continuar incrementando corretamente.
+- ajusta sequências (`SERIAL`) conforme a lógica legada; a operação setval não é transacional e sua segurança ainda não foi comprovada.
+- fecha a origem antes da confirmação normal da transação PostgreSQL; isso não garante rollback de todos os efeitos no destino.
 
 ## 4) Validar
 
