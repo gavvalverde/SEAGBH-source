@@ -1010,3 +1010,197 @@ class DiagnosticoEsquemaSQLiteTests(unittest.TestCase):
                 self.mod.diagnosticar_esquema(conn)
             self.assertTrue(conn.in_transaction)
 
+class BootstrapEsquemaSQLiteLabTests(unittest.TestCase):
+    def setUp(self):
+        from src.core import bootstrap_sqlite_lab as lab
+        self.lab = lab
+        self.banco = Path(self.enterContext(tempfile.TemporaryDirectory())) / "bootstrap-lab.db"
+        self.conn = self.enterContext(closing(sqlite3.connect(self.banco)))
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute("PRAGMA trusted_schema=OFF")
+
+    def assinatura(self, conn=None):
+        return (conn or self.conn).execute(
+            "SELECT type,name,tbl_name,sql FROM main.sqlite_schema ORDER BY type,name").fetchall()
+
+    def versao(self):
+        return self.conn.execute("PRAGMA user_version").fetchone()[0]
+
+    def inicializar(self):
+        resultado = self.lab.inicializar_esquema_lab(self.conn)
+        self.assertFalse(self.conn.in_transaction)
+        return resultado
+
+    def criar_referencia(self, ausentes=()):
+        for ddl in self.lab._ddl_referencia(ausentes):
+            self.conn.execute(ddl)
+
+    def test_novo_versionado_idempotente_e_paridade_database(self):
+        novo = self.inicializar()
+        self.assertTrue(novo.criado)
+        self.assertEqual((novo.versao_anterior, novo.versao), (0, 1))
+        antes = self.assinatura()
+        outro = self.banco.with_name("database-atual.db")
+        with patch.object(database, "_load_env_file"), \
+             patch.object(database, "get_db_path", return_value=str(outro)), \
+             patch.dict(os.environ, {"SEAGBH_DB_ENGINE": "sqlite"}, clear=True):
+            db = database.Database()
+        db.fechar()
+        with closing(sqlite3.connect(outro)) as atual:
+            self.assertEqual(self.assinatura(atual), antes)
+        repetido = self.inicializar()
+        self.assertFalse(repetido.criado)
+        self.assertEqual((repetido.versao_anterior, repetido.versao), (1, 1))
+        self.assertEqual(self.assinatura(), antes)
+
+    def test_legado_migra_preserva_dados_e_sequencia(self):
+        self.criar_referencia(("local_evento", "notas"))
+        self.conn.execute("INSERT INTO eventos(id,nome_evento,responsavel,data_inicio,data_fim) "
+                          "VALUES(40,'Legado','Equipe','01/01/2000','02/01/2000')")
+        self.conn.commit()
+        self.assertEqual(self.inicializar().colunas_adicionadas, ("local_evento", "notas"))
+        self.assertEqual(self.conn.execute("SELECT id,nome_evento,local_evento,notas FROM eventos").fetchall(),
+                         [(40, "Legado", "Não especificado", "")])
+        self.assertEqual(self.conn.execute("SELECT seq FROM sqlite_sequence WHERE name='eventos'").fetchall(), [(40,)])
+        self.assertEqual(self.inicializar().colunas_adicionadas, ())
+        self.conn.execute("INSERT INTO eventos(nome_evento,responsavel,data_inicio,data_fim) "
+                          "VALUES('Novo','Equipe','01/01/2000','02/01/2000')")
+        self.conn.commit()
+        self.assertEqual(self.conn.execute("SELECT max(id) FROM eventos").fetchone(), (41,))
+
+    def test_legado_parcial_preserva_coluna_existente(self):
+        self.criar_referencia(("notas",))
+        self.conn.execute("INSERT INTO eventos(nome_evento,local_evento,responsavel,data_inicio,data_fim) "
+                          "VALUES('Legado','Sala original','Equipe','01/01/2000','02/01/2000')")
+        self.conn.commit()
+        self.assertEqual(self.inicializar().colunas_adicionadas, ("notas",))
+        self.assertEqual(self.conn.execute("SELECT local_evento,notas FROM eventos").fetchall(),
+                         [("Sala original", "")])
+
+    def test_falha_ddl_versao_e_commit_revertem_bootstrap_inteiro(self):
+        for fase in ("ddl", "versao", "commit"):
+            with self.subTest(fase=fase):
+                def negar(acao, arg1, arg2, *_):
+                    if fase == "ddl" and acao == sqlite3.SQLITE_CREATE_TABLE and arg1 == "manutencao":
+                        return sqlite3.SQLITE_DENY
+                    if fase == "versao" and acao == sqlite3.SQLITE_PRAGMA and arg1 == "user_version" and arg2 is not None:
+                        return sqlite3.SQLITE_DENY
+                    if fase == "commit" and acao == sqlite3.SQLITE_TRANSACTION and arg1 == "COMMIT":
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+                self.conn.set_authorizer(negar)
+                try:
+                    with self.assertRaisesRegex(self.lab.ErroBootstrapSQLite, "operacao_sqlite_falhou"):
+                        self.inicializar()
+                finally:
+                    self.conn.set_authorizer(None)
+                self.assertFalse(self.conn.in_transaction)
+                self.assertEqual(self.assinatura(), [])
+                self.assertEqual(self.versao(), 0)
+        self.assertTrue(self.inicializar().criado)
+
+    def test_falha_segundo_alter_reverte_primeiro(self):
+        self.criar_referencia(("local_evento", "notas"))
+        antes = self.assinatura()
+        alters = []
+        def negar(acao, *_):
+            if acao == sqlite3.SQLITE_ALTER_TABLE:
+                alters.append(acao)
+                if len(alters) == 2:
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        self.conn.set_authorizer(negar)
+        try:
+            with self.assertRaisesRegex(self.lab.ErroBootstrapSQLite, "operacao_sqlite_falhou"):
+                self.inicializar()
+        finally:
+            self.conn.set_authorizer(None)
+        self.assertEqual(len(alters), 2)
+        self.assertEqual(self.assinatura(), antes)
+        self.assertEqual(self.versao(), 0)
+        self.assertEqual(self.inicializar().colunas_adicionadas, ("local_evento", "notas"))
+
+    def test_ddl_extra_ou_check_diferente_nao_e_aceito(self):
+        self.criar_referencia()
+        self.conn.execute("CREATE INDEX extra ON eventos(nome_evento)")
+        antes = self.assinatura()
+        with self.assertRaisesRegex(self.lab.ErroBootstrapSQLite, "ddl_nao_reconhecido"):
+            self.inicializar()
+        self.assertEqual(self.assinatura(), antes)
+        self.conn.execute("DROP INDEX extra")
+        self.conn.execute("DROP TABLE movimentacoes")
+        ddl = next(d for d in self.lab._DDL if d.startswith("CREATE TABLE IF NOT EXISTS movimentacoes "))
+        self.conn.execute(ddl.replace("CHECK(tipo IN ('saida', 'retorno'))", ""))
+        antes = self.assinatura()
+        with self.assertRaisesRegex(self.lab.ErroBootstrapSQLite, "ddl_nao_reconhecido"):
+            self.inicializar()
+        self.assertEqual(self.assinatura(), antes)
+        self.assertEqual(self.versao(), 0)
+
+    def test_versao_desconhecida_e_marcador_sem_estrutura(self):
+        for versao, codigo in ((99, "versao_desconhecida"), (1, "versao_sem_estrutura_correspondente")):
+            self.conn.execute(f"PRAGMA user_version={versao}")
+            with self.assertRaisesRegex(self.lab.ErroBootstrapSQLite, codigo):
+                self.inicializar()
+            self.assertEqual(self.versao(), versao)
+            self.assertEqual(self.assinatura(), [])
+        self.conn.execute("PRAGMA user_version=0")
+        self.conn.execute("PRAGMA application_id=123")
+        with self.assertRaisesRegex(self.lab.ErroBootstrapSQLite, "application_id_desconhecido"):
+            self.inicializar()
+
+    def test_dados_invalidos_impedem_migracao_e_versao(self):
+        self.criar_referencia(("local_evento", "notas"))
+        self.conn.execute("PRAGMA foreign_keys=OFF")
+        self.conn.execute("INSERT INTO movimentacoes(evento_id,equipamento_id,data_movimentacao,tipo) "
+                          "VALUES(88,99,'sintetico',NULL)")
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        antes = self.assinatura()
+        with self.assertRaisesRegex(self.lab.ErroBootstrapSQLite, "diagnostico_incompativel"):
+            self.inicializar()
+        self.assertEqual(self.assinatura(), antes)
+        self.assertEqual(self.versao(), 0)
+        self.assertEqual(self.conn.execute("SELECT evento_id,equipamento_id,tipo FROM movimentacoes").fetchall(),
+                         [(88,99,None)])
+
+    def test_transacao_do_chamador_nao_e_encerrada(self):
+        self.conn.execute("BEGIN")
+        self.conn.execute("CREATE TABLE pendente(id INTEGER)")
+        with self.assertRaisesRegex(self.lab.ErroBootstrapSQLite, "conexao_ociosa_necessaria"):
+            self.inicializar()
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertEqual(self.assinatura(), [])
+
+    def test_configuracao_e_objetos_temporarios_recusados(self):
+        self.conn.execute("PRAGMA trusted_schema=ON")
+        with self.assertRaisesRegex(self.lab.ErroBootstrapSQLite, "configuracao_lab_necessaria"):
+            self.inicializar()
+        self.conn.execute("PRAGMA trusted_schema=OFF")
+        self.conn.execute("CREATE TEMP TABLE eventos(id INTEGER)")
+        with self.assertRaisesRegex(self.lab.ErroBootstrapSQLite, "objetos_temporarios_nao_suportados"):
+            self.inicializar()
+        self.conn.execute("DROP TABLE temp.eventos")
+        self.conn.execute("ATTACH DATABASE ':memory:' AS outro")
+        with self.assertRaisesRegex(self.lab.ErroBootstrapSQLite, "banco_anexado_nao_suportado"):
+            self.inicializar()
+        self.conn.execute("DETACH DATABASE outro")
+        self.assertTrue(self.inicializar().criado)
+
+    def test_duas_inicializacoes_concorrentes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        barreira = threading.Barrier(2, timeout=10)
+        def inicializar():
+            with closing(sqlite3.connect(self.banco, timeout=30)) as conn:
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("PRAGMA trusted_schema=OFF")
+                barreira.wait()
+                return self.lab.inicializar_esquema_lab(conn)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tarefas = [pool.submit(inicializar) for _ in range(2)]
+            resultados = [t.result(timeout=45) for t in tarefas]
+        self.assertEqual(sorted(r.versao_anterior for r in resultados), [0,1])
+        self.assertEqual(sum(r.criado for r in resultados), 1)
+        self.assertEqual(self.versao(), 1)
+
