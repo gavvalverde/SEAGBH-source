@@ -244,6 +244,18 @@ class SessaoReferenciaLab:
             self._ancora = (agora, inicio)
             return ref
 
+    def _limites_brutos(self):
+        """Chamador mantém lock; limites não implicam autorização."""
+        p._exigir(self._ancora is not None, "ancora_ausente")
+        t = self._ler_tick()
+        agora, inicio = self._ancora
+        return agora, agora+1+(t-inicio+_NS-1)//_NS
+
+    def limites(self):
+        """Limites para persistir negativas mesmo no vencimento. Não autoriza."""
+        with self._lock:
+            return self._limites_brutos()
+
     def intervalo(self):
         """Limites UTC inclusivos conservadores; NÃO autorizam offline sozinhos.
 
@@ -252,10 +264,7 @@ class SessaoReferenciaLab:
         Exige fonte monotônica confiável que conte suspensão. Sem persistência.
         """
         with self._lock:
-            p._exigir(self._ancora is not None, "ancora_ausente")
-            t = self._ler_tick()
-            agora, inicio = self._ancora
-            superior = agora+1+(t-inicio+_NS-1)//_NS
+            agora, superior = self._limites_brutos()
             if superior >= min(self.pin.fim, agora+p.MAX_OFFLINE, p.MAX_TEMPO):
                 self._ancora = None
                 raise p.Recusa("ancora_expirada")
