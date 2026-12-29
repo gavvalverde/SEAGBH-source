@@ -64,7 +64,14 @@ def main():
     python = ambiente / "Scripts/python.exe"
     wheels = raiz / "wheels"
     wheels.mkdir()
+    windows = Path(os.environ["SystemRoot"]).resolve()
+    python_base = Path(sys.base_prefix).resolve()
+    # A busca de DLLs do PyInstaller não deve alcançar SDKs de terceiros
+    # preinstalados no runner (por exemplo, o JDK e seu runtime C).
+    caminhos = (ambiente / "Scripts", python_base, python_base / "DLLs",
+                windows / "System32", windows)
     env = dict(os.environ, TMP=str(raiz), TEMP=str(raiz), TMPDIR=str(raiz),
+               PATH=os.pathsep.join(map(str, caminhos)),
                PYINSTALLER_CONFIG_DIR=str(raiz / "pyinstaller-cache"))
     executar(python, "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check",
              "--no-input", "download", "--only-binary=:all:", "--require-hashes",
@@ -104,6 +111,14 @@ def main():
                             and obj[2].isupper()):
                         nome, origem, tipo = obj
                         print(f"{tipo} {nome} <- {origem}", flush=True)
+                        origem_real = Path(origem).resolve(strict=True)
+                        # Apenas fontes da fixture, runtime oficial do Python,
+                        # PyInstaller da venv, System32 e intermediários do build.
+                        permitidos = (raiz / variante / "pacote", python_base,
+                                      ambiente / "Lib/site-packages/PyInstaller",
+                                      windows / "System32", build / "work")
+                        if not any(origem_real.is_relative_to(p.resolve()) for p in permitidos):
+                            raise ValueError(f"origem fora do inventário de build: {nome}")
                     else:
                         for item in obj:
                             inventario(item)
