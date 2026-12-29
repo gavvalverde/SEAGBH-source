@@ -353,16 +353,49 @@ class IntegracaoMigradaTest(unittest.TestCase):
     def test_perda_resposta_integrada_exige_nova_consulta_sem_nova_vaga(self):
         self.ativar()
         ev = self.i.sincronizar(self.c)
-        original = self.emissor.responder
-        def perder(pedido, prova):
-            original(pedido, prova)
-            raise OSError("resposta perdida")
-        self.emissor.responder = perder
+        original = self.c.sincronizar
+        def perder(*, consultar, obter_pacote):
+            def transporte(pedido, prova):
+                # Perda no transporte DEPOIS de a consulta integrada retornar:
+                # o lock da origem e os commits do destino já terminaram.
+                consultar(pedido, prova)
+                raise OSError("resposta perdida")
+            return original(consultar=transporte, obter_pacote=obter_pacote)
+        self.c.sincronizar = perder
         try:
             with self.assertRaisesRegex(OSError, "resposta perdida"):
                 self.i.sincronizar(self.c)
         finally:
+            self.c.sincronizar = original
+        self.assertEqual(self.estado_cliente()["estado"]["revisao"], ev.revisao_estado)
+        ds = self.estado_destino()["dispositivos"][self.v.dispositivo]
+        self.assertEqual(ds["revisao"], ev.revisao_estado+1)
+        self.assertEqual(ds["ativacao"], ev.ativacao)
+        with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
+            self.i.verificar_offline(self.c)
+        novo = self.i.sincronizar(self.c)
+        self.assertEqual(novo.ativacao, ev.ativacao)
+        self.assertEqual(novo.revisao_estado, ev.revisao_estado+2)
+        self.assertEqual(len(self.estado_destino()["dispositivos"]), 1)
+
+    def test_oserror_dentro_lock_origem_recusa_e_preserva_vaga(self):
+        """Contrato atual: _abrir traduz OSError do corpo da transação."""
+        self.ativar()
+        ev = self.i.sincronizar(self.c)
+        original = self.emissor.responder
+        def perder(pedido, prova):
+            original(pedido, prova)
+            raise OSError("falha interna simulada")
+        self.emissor.responder = perder
+        try:
+            with self.assertRaisesRegex(RecusaRegistro, "^registro_indisponivel$"):
+                self.i.sincronizar(self.c)
+        finally:
             self.emissor.responder = original
+        self.assertEqual(self.estado_cliente()["estado"]["revisao"], ev.revisao_estado)
+        ds = self.estado_destino()["dispositivos"][self.v.dispositivo]
+        self.assertEqual(ds["revisao"], ev.revisao_estado+1)
+        self.assertEqual(ds["ativacao"], ev.ativacao)
         with self.assertRaisesRegex(p.Recusa, "ancora_ausente"):
             self.i.verificar_offline(self.c)
         novo = self.i.sincronizar(self.c)
