@@ -140,7 +140,9 @@ class BackupSQLite(unittest.TestCase):
         self.assertFalse(any(Path(str(caminho) + s).exists() for s in ("-wal", "-shm", "-journal")))
 
     def test_semantica_fk_ausente_e_orfao_passam_validacao_basica(self):
-        ddl = DDL.split("CREATE TABLE futuro")[0].replace("REFERENCES eventos(id)", "")
+        ddl = (DDL.split("CREATE TABLE futuro")[0]
+               .replace("local_evento TEXT,", "local_evento TEXT NOT NULL,")
+               .replace("REFERENCES eventos(id)", ""))
         caminho = self._artefato_semantico("orfao", ddl=ddl, dados="""
             INSERT INTO movimentacoes VALUES(1,999,1,'01/01/2000','saida');
         """)
