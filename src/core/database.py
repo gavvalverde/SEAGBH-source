@@ -445,20 +445,32 @@ class Database:
 
     def _atualizar_estrutura(self):
         """Adiciona colunas novas se não existirem (migração)."""
-        if self._sqlite_protegido:
-            # Serializa a inspeção e as alterações entre inicializações.
-            self.cursor.execute("BEGIN IMMEDIATE")
-        for col, ddl in [
+        migracoes = (
             ("local_evento", "ALTER TABLE eventos ADD COLUMN local_evento TEXT NOT NULL DEFAULT 'Não especificado'"),
             ("notas",        "ALTER TABLE eventos ADD COLUMN notas TEXT DEFAULT ''"),
-        ]:
+        )
+        if self.backend == "sqlite":
+            # Serializa a inspeção e os ALTERs também no caminho padrão.
+            # O bootstrap anterior já foi confirmado por _criar_tabelas.
+            try:
+                self.cursor.execute("BEGIN IMMEDIATE")
+                for col, ddl in migracoes:
+                    if not self._coluna_existe("eventos", col):
+                        self.cursor.execute(ddl)
+                self.conn.commit()
+            except BaseException as erro:
+                self._reverter_operacao_composta(erro)
+                raise
+            return
+
+        # Preserva o comportamento PostgreSQL legado; revisão independente.
+        for col, ddl in migracoes:
             if self._coluna_existe("eventos", col):
                 continue
             try:
                 self.cursor.execute(ddl)
             except Exception:
-                if self._sqlite_protegido:
-                    raise
+                pass
         self.conn.commit()
 
     @contextmanager
