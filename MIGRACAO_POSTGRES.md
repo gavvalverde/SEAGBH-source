@@ -1,77 +1,22 @@
-# Migração para PostgreSQL
+# Migração para PostgreSQL (legado, homologação)
 
-> **ATENÇÃO: PROCEDIMENTO LEGADO.** Este documento descreve a conexão
-> PostgreSQL direta que já existe no código, destinada a testes de uma
-> instalação tradicional. **Não é a arquitetura aprovada para o futuro
-> Supabase multiempresa.** Não distribua `SEAGBH_DB_PASSWORD`, credenciais
-> PostgreSQL privilegiadas ou `service_role` no aplicativo Windows. O script
-> de migração aceita `--truncate`, que pode apagar dados do destino.
-> Consulte `docs/arquitetura-multiativacao.md` antes de qualquer migração.
-> SEG-03F.3a protege somente a origem; não libera a migração operacional.
-> A política de destino, TRUNCATE, sequências e recuperação está pendente (F.3b).
->
+**Não executar contra bancos reais.** O caminho PostgreSQL direto não é a arquitetura Supabase multiempresa (ver docs/arquitetura-multiativacao.md). F.3a protege a origem; F.3b restringe a carga ao schema novo e isolado em ambiente autorizado de homologação. Nenhum teste real de PostgreSQL ou aceite operacional foi realizado.
 
-Este projeto agora suporta dois bancos:
-- `sqlite` (padrão atual)
-- `postgres` (multiusuário)
+Os manuais históricos docs/manual_implantacao_postgresql_v2.txt e .pdf descrevem a CLI antiga e não são instruções de implantação válidas para este contrato. Não executar seus comandos de migração.
 
-## 1) Pré-requisitos
+O comando histórico com --truncate foi aposentado: a opção é recusada, sem conexão. Não existe modo de sobrescrever, anexar ou reutilizar tabelas existentes. O aplicativo PostgreSQL legado permanece inalterado e não seleciona automaticamente o schema criado.
 
-1. PostgreSQL instalado e em execução.
-2. Banco criado (ex.: `seagbh`).
-3. Dependência Python instalada:
+## Contrato de homologação futura
 
-```powershell
-pip install "psycopg[binary]"
-```
+- SQLite existente, caminho explícito, diretório local confiável; concessão cooperativa e snapshot somente leitura. Fechar clientes antigos e controlar escritores externos.
+- Servidor PostgreSQL dedicado, confiável, explicitamente autorizado, sem dados reais, sem event triggers ou extensões não avaliados e com role de teste não privilegiada, autorizada a criar apenas o schema previsto. Não usar Supabase ou conta administrativa.
+- TLS verify-full, CA confiável instalada/configurada pelo operador, credencial de teste entregue ao processo na variável SEAGBH_DB_PASSWORD (não colocar em argumentos, logs ou arquivos versionados). O script não carrega .env nem usa valores padrão de host, usuário, porta ou banco. Ambiente libpq confiável, sem redirecionamentos por serviço/hostaddr. Conferir endpoint, certificado, banco e role contra o plano.
+- Schema novo equipalvo_migracao_<identificador>, não public. CREATE SCHEMA sem IF NOT EXISTS. DDL e carga qualificadas, uma transação, reinício transacional das sequências preservando a marca AUTOINCREMENT da origem. IDs positivos de faixa SERIAL, com espaço para pelo menos um próximo ID. Se a origem não oferecer sqlite_sequence ou projeções esperadas, recusar. Não é validação integral do esquema ou dos dados.
 
-## 2) Configurar conexão
+A CLI exige --sqlite-path, --pg-host, --pg-port, --pg-db, --pg-user, --pg-schema e --confirmar-homologacao. A confirmação expressa intenção do operador, não é mecanismo de autorização independente. O uso real depende de procedimento homologado e autorização específica.
 
-Edite [.env](.env) e preencha:
+## Falha e recuperação
 
-- `SEAGBH_DB_ENGINE=postgres`
-- `SEAGBH_DB_HOST`
-- `SEAGBH_DB_PORT`
-- `SEAGBH_DB_NAME`
-- `SEAGBH_DB_USER`
-- `SEAGBH_DB_PASSWORD`
+Falha antes de commit tenta rollback. Falha do rollback é estado não confirmado. Falha durante commit é indeterminada: a transação pode ter sido confirmada antes de perder a resposta. Não repetir automaticamente, não apagar schema, não inferir rollback. Encerrar recursos, verificar destino por conexão independente autorizada e reconciliar o resultado com a origem preservada. Schema existente impede nova carga. Falha de fechamento após commit confirmado é distinta de falha de commit.
 
-Observação: o sistema e os scripts em `tools/` carregam automaticamente o arquivo `.env`.
-
-Teste a conexão antes da migração:
-
-```powershell
-python tools/testar_conexao_postgres.py
-```
-
-## 3) Migrar dados do SQLite
-
-Exemplo histórico de comando, **não executar contra dados reais nesta etapa**.
-O caminho SQLite é obrigatório e deve apontar para arquivo existente em volume
-local confiável; caminhos relativos explícitos são interpretados a partir do
-diretório atual, sem resolver links antes da validação da barreira.
-A origem usa concessão compartilhada, mode=ro e snapshot único; isso não
-impede clientes antigos/externos de ignorar a barreira. O app deve estar
-fechado, e o destino e o uso de --truncate exigem autorização separada:
-
-```powershell
-python tools/migrar_sqlite_para_postgres.py --sqlite-path .\src\seaghb.db --truncate
-```
-
-O script:
-- cria o schema no PostgreSQL se necessário;
-- copia dados preservando IDs;
-- ajusta sequências (`SERIAL`) conforme a lógica legada; a operação setval não é transacional e sua segurança ainda não foi comprovada.
-- fecha a origem antes da confirmação normal da transação PostgreSQL; isso não garante rollback de todos os efeitos no destino.
-
-## 4) Validar
-
-1. Abra o sistema com `SEAGBH_DB_ENGINE=postgres`.
-2. Confira telas principais: Equipamentos, Eventos, Manutenção e Relatórios.
-3. Faça um teste de escrita (cadastro + consulta + retorno).
-
-## 5) Rollback rápido
-
-Se precisar voltar imediatamente:
-- troque `SEAGBH_DB_ENGINE=sqlite` no `.env`;
-- reinicie o sistema.
+Trocar SEAGBH_DB_ENGINE não desfaz dados copiados ou alterações posteriores. Nenhuma reversão automática ou migração de produção está autorizada. Ver docs/sqlite-seg-03f3a.md e docs/sqlite-seg-03f3b.md.
