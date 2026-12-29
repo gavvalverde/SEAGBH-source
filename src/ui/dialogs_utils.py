@@ -180,7 +180,7 @@ class _BackupThread(ThreadComFechamentoSQLite):
             self.resultado = criar_backup(
                 backend=self._backend, origem=self._origem, pasta=self._pasta,
                 cancelar=self._cancelamento.is_set, progresso=self.progresso.emit,
-                protegido=self._protegido,
+                protegido=self._protegido, retencao_semantica=True,
             )
         except FechamentoOrigemPendente as exc:
             self.erro = exc
@@ -215,7 +215,9 @@ class FazerBackupDialog(QDialog):
 
         descricao = QLabel(
             "Crie uma cópia validada dos dados já salvos. "
-            "Alterações ainda não confirmadas não fazem parte do backup."
+            "Alterações ainda não confirmadas não fazem parte do backup. "
+            "A retenção preserva arquivos inconsistentes ou inconclusivos; "
+            "acompanhe o espaço disponível em disco."
         )
         descricao.setWordWrap(True)
         layout.addWidget(descricao)
@@ -395,7 +397,12 @@ class FazerBackupDialog(QDialog):
             mensagens = self._mensagens_avisos(avisos)
             if self._cancelamento_solicitado:
                 mensagens.append("O backup foi publicado apesar do pedido de cancelamento.")
-            texto = f"Backup criado e validado:\n{resultado.caminho.name}"
+            texto = f"Backup criado e validado (integridade básica):\n{resultado.caminho.name}"
+            if resultado.retencao is not None and resultado.retencao.semantica:
+                texto += (
+                    f"\nBackups elegíveis observados e preservados: {resultado.retencao.validos_preservados}."
+                    f"\nArquivos não elegíveis pelo diagnóstico: {resultado.retencao.preservados_semantica}."
+                )
             self.progresso.setValue(100)
             if mensagens:
                 self.status.setText("Backup concluído com avisos.")
@@ -421,6 +428,10 @@ class FazerBackupDialog(QDialog):
             "limpeza_lock_falhou": "A liberação do controle de operação não foi concluída; procure suporte antes de tentar novamente.",
             "lock_alterado_nao_removido": "O controle de operação mudou e foi preservado; procure suporte.",
             "candidato_nao_validado_preservado": "Arquivos que não puderam ser validados foram preservados.",
+            "candidato_semantico_nao_elegivel_preservado": (
+                "Arquivos com inconsistências ou diagnóstico inconclusivo foram preservados. "
+                "O limite de retenção não é um limite de espaço em disco."
+            ),
             "pos_publicacao_incompleta": "Uma etapa complementar após a publicação não foi concluída.",
         }
         return list(dict.fromkeys(mensagens.get(aviso.split(":", 1)[0],
