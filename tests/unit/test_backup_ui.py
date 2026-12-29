@@ -167,6 +167,8 @@ class BackupUI(unittest.TestCase):
             self.assertEqual(kwargs["origem"], str(self.origem))
             self.assertEqual(kwargs["pasta"], str(self.pasta))
             self.assertEqual(kwargs.get("manter", 10), 10)
+            self.assertIs(kwargs["retencao_semantica"], True)
+            self.assertIs(kwargs["protegido"], False)
             self.assertTrue(callable(kwargs["cancelar"]))
             return self._resultado()
 
@@ -202,8 +204,76 @@ class BackupUI(unittest.TestCase):
                 self.assertEqual(copia.execute("SELECT COUNT(*) FROM equipamentos").fetchone(), (2,))
                 self.assertEqual(copia.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
             principal.rollback()
-        self.info.assert_called_once()
+        # A fixture permissiva original é preservada, mas não elegível à retenção.
+        self.aviso.assert_called_once()
+        self.assertIn("diagnóstico inconclusivo", self.aviso.call_args.args[2])
+        self.info.assert_not_called()
         self.erro.assert_not_called()
+        self.assertFalse(any(p.name.startswith(".seagbh") for p in self.pasta.iterdir()))
+
+
+    def test_worker_protegido_adota_retencao_semantica(self):
+        servico = self._patch(ui, "criar_backup", return_value=self._resultado())
+        dialogo = self._dialogo(db=types.SimpleNamespace(
+            backend="sqlite", banco_backup_protegido=self.origem))
+        dialogo._fazer_backup()
+        self._aguardar(lambda: not dialogo.em_andamento)
+        servico.assert_called_once()
+        kwargs = servico.call_args.kwargs
+        self.assertIs(kwargs["protegido"], True)
+        self.assertIs(kwargs["retencao_semantica"], True)
+        self.assertEqual(kwargs["origem"], self.origem)
+        self.assertEqual(kwargs["pasta"], self.pasta)
+        self.get_path.assert_not_called()
+        self.erro.assert_not_called()
+
+    def test_retencao_real_da_ui_preserva_inconclusivos_e_limite_elegivel(self):
+        # Origem atual deliberadamente incompatível (fixture DDL original).
+        # Catálogo sintético com 11 elegíveis e um arquivo desconhecido.
+        ddl = (DDL.split("CREATE TABLE futuro")[0]
+               .replace("local_evento TEXT,", "local_evento TEXT NOT NULL,")
+               .replace("REFERENCES eventos(id),", "REFERENCES eventos(id) ON DELETE CASCADE,")
+               .replace("equipamento_id INTEGER NOT NULL REFERENCES equipamentos(id),\n data_movimentacao",
+                        "equipamento_id INTEGER NOT NULL REFERENCES equipamentos(id) ON DELETE CASCADE,\n data_movimentacao"))
+        modelo = self.raiz / "modelo.db"
+        with closing(sqlite3.connect(modelo)) as conn:
+            conn.executescript(ddl)
+            conn.commit()
+        self.pasta.mkdir()
+        elegiveis = []
+        for indice in range(11):
+            nome = f"seagbh-sqlite-v1-20260101T0000{indice:02d}000000Z-{indice:032x}.db"
+            caminho = self.pasta / nome
+            caminho.write_bytes(modelo.read_bytes())
+            elegiveis.append(caminho)
+        desconhecido = self.pasta / ("seagbh-sqlite-v1-20260101T000012000000Z-" + "f" * 32 + ".db")
+        desconhecido.write_bytes(modelo.read_bytes())
+        with closing(sqlite3.connect(desconhecido)) as conn:
+            conn.execute("PRAGMA user_version=99")
+            conn.commit()
+        resgate = self.pasta / "resgate.db"
+        resgate.write_bytes(b"resgate sintetico")
+        antes = {p: p.read_bytes() for p in [*elegiveis[1:], desconhecido, resgate]}
+        dialogo = self._dialogo()
+        dialogo._fazer_backup()
+        self._aguardar(lambda: not dialogo.em_andamento)
+        self.assertFalse(elegiveis[0].exists())
+        self.assertEqual({p: p.read_bytes() for p in antes}, antes)
+        novos = set(self.pasta.glob("*.db")) - set(antes)
+        self.assertEqual(len(novos), 1)
+        with closing(sqlite3.connect(novos.pop())) as copia:
+            self.assertEqual(copia.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(copia.execute("SELECT COUNT(*) FROM equipamentos").fetchone(), (1,))
+        self.assertEqual(len(list(self.pasta.glob("*.db"))), 13)
+        self.aviso.assert_called_once()
+        texto = self.aviso.call_args.args[2]
+        for esperado in ("integridade básica", "preservados: 10", "diagnóstico: 2",
+                         "diagnóstico inconclusivo", "espaço em disco"):
+            self.assertIn(esperado, texto)
+        self.assertNotIn("candidato_semantico_nao_elegivel_preservado", texto)
+        self.info.assert_not_called()
+        self.erro.assert_not_called()
+        self.assertEqual(dialogo.status.text(), "Backup concluído com avisos.")
         self.assertFalse(any(p.name.startswith(".seagbh") for p in self.pasta.iterdir()))
 
     def test_progresso_na_ui_e_event_loop_responsivo(self):
