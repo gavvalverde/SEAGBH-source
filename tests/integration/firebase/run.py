@@ -17,6 +17,7 @@ def main():
     politicas = parser.add_mutually_exclusive_group()
     politicas.add_argument("--politica-uid", action="store_true", help="Executa o contrato de referência por UID.")
     politicas.add_argument("--politica-k70", action="store_true", help="Executa a proposta separada de claims da K70.")
+    politicas.add_argument("--politica-uid-endurecida", action="store_true", help="Executa a candidata K70.2, sem deploy.")
     args = parser.parse_args()
     firebase = shutil.which(args.firebase)
     if not firebase or not shutil.which("java"):
@@ -29,7 +30,12 @@ def main():
         for nome in ("firebase.json", "rules.fixture.json", "test_rtdb.py"):
             shutil.copyfile(fonte / nome, pasta / nome)
         teste = "test_rtdb.py"
-        if args.politica_uid or args.politica_k70:
+        if args.politica_uid_endurecida:
+            teste = "test_uid_endurecida.py"
+            shutil.copyfile(fonte / "test_uid_rtdb.py", pasta / "test_uid_rtdb.py")
+            shutil.copyfile(fonte / teste, pasta / teste)
+            shutil.copyfile(fonte / "rules.uid-endurecida.fixture.json", pasta / "rules.fixture.json")
+        elif args.politica_uid or args.politica_k70:
             teste, regras = (
                 ("test_claims_k70.py", "rules.claims-k70.fixture.json") if args.politica_k70
                 else ("test_uid_rtdb.py", "rules.uid.fixture.json")
