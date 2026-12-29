@@ -121,7 +121,8 @@ class MainWindow(QMainWindow):
 
     def __init__(self, alerta_vencimento: dict | None = None,
                  alerta_revogacao: dict | None = None, *,
-                 banco_sqlite_protegido: str | Path | None = None):
+                 banco_sqlite_protegido: str | Path | None = None,
+                 sqlite_somente_existente: bool = False):
         super().__init__()
         self.setWindowTitle("SEAGBH — Sistema de Almoxarifado")
         self.resize(1280, 720)
@@ -133,8 +134,14 @@ class MainWindow(QMainWindow):
         self._alerta_revogacao = alerta_revogacao
 
         # Banco de dados
+        if type(sqlite_somente_existente) is not bool or (
+                sqlite_somente_existente and banco_sqlite_protegido is None):
+            raise ValueError("modo_abertura_sqlite_invalido")
+        self._piloto_existente = sqlite_somente_existente
         self._sqlite_protegido = banco_sqlite_protegido is not None
-        self._abrir_banco = (partial(Database, banco_sqlite_protegido=banco_sqlite_protegido)
+        opcoes = {"sqlite_somente_existente": True} if self._piloto_existente else {}
+        self._abrir_banco = (partial(Database, banco_sqlite_protegido=banco_sqlite_protegido,
+                                     **opcoes)
                              if self._sqlite_protegido else Database)
         self._encerrando = False
         self.encerramento_confirmado = False
@@ -645,6 +652,10 @@ class MainWindow(QMainWindow):
     def _verificar_atualizacao(self):
         if self._encerrando or self._dl_thread is not None or self._consulta_atualizacao is not None:
             return
+        if self._piloto_existente:
+            QMessageBox.warning(self, "Atualização",
+                                "Atualização indisponível durante o piloto SQLite protegido.")
+            return
         self.btn_atualizar.setEnabled(False)
         self.btn_atualizar.setText("Verificando atualização…")
         self._consulta_atualizacao = _ConsultaAtualizacaoThread(self)
@@ -687,7 +698,7 @@ class MainWindow(QMainWindow):
             self._iniciar_download(info["url"], versao, sha256=info["sha256"])
 
     def _iniciar_download(self, url: str, versao: str, sha256: str):
-        if self._encerrando or self._dl_thread is not None:
+        if self._encerrando or self._dl_thread is not None or self._piloto_existente:
             return
         self._prog = QProgressDialog(
             f"Baixando SEAGBH v{versao}…", "Cancelar", 0, 100, self

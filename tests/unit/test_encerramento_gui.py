@@ -822,6 +822,96 @@ class EncerramentoGUI(unittest.TestCase):
         self.assertIsNone(db.conn)
         self.assertIsNone(db.cursor)
 
+
+    def test_piloto_existente_gui_bloqueia_atualizacao_e_conserva_worker(self):
+        db = database.Database(banco_sqlite_protegido=self.banco)
+        db.fechar()
+        janela = main_window.MainWindow(banco_sqlite_protegido=self.banco,
+                                        sqlite_somente_existente=True)
+        self.janelas.append(janela)
+        janela.tab_dashboard._timer_inicial.stop()
+        janela._timer_atrasos.stop()
+        self.assertTrue(janela.db.configuracao_sessao.somente_existente)
+        with patch.object(main_window, "_ConsultaAtualizacaoThread") as consultar, \
+             patch.object(main_window, "_DownloadThread") as baixar:
+            janela._verificar_atualizacao()
+            janela._iniciar_download("https://sintetico.invalid", "0", "a" * 64)
+            consultar.assert_not_called()
+            baixar.assert_not_called()
+        self.avisar.assert_called_once()
+        self.assertIn("piloto SQLite protegido", self.avisar.call_args.args[2])
+        self.assertEqual(self._sondar_manutencao(), "ocupado")
+        janela.tab_dashboard.atualizar()
+        self._aguardar(lambda: not janela.tab_dashboard.consultando)
+        self.assertEqual(janela.tab_dashboard.card_equip["valor"].text(), "0")
+        janela.close()
+        self._aguardar(lambda: janela.encerramento_confirmado)
+        self.assertEqual(self._sondar_manutencao(), "livre")
+
+    def test_entrada_main_piloto_existente_sem_fallback_em_subprocesso(self):
+        codigo = r"""
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import QApplication, QMessageBox
+import main_qt
+from core.database import Database
+from core.barreira_sqlite import adquirir_manutencao
+from ui.main_window import MainWindow
+
+banco, modo = Path(sys.argv[1]), sys.argv[2]
+if modo != "ausente":
+    db = Database(banco_sqlite_protegido=banco)
+    db.fechar()
+janela = None
+chamadas = []
+class Janela(MainWindow):
+    def __init__(self, **kwargs):
+        global janela
+        chamadas.append(kwargs)
+        assert kwargs["banco_sqlite_protegido"] == banco
+        assert kwargs["sqlite_somente_existente"] is True
+        super().__init__(**kwargs)
+        janela = self
+        assert self.db.configuracao_sessao.somente_existente
+        QTimer.singleShot(0, self.solicitar_saida)
+
+concessao = adquirir_manutencao(backend="sqlite", banco=banco) if modo == "ocupado" else None
+try:
+    with patch.object(main_qt, "licenca_ativa", return_value=(True, "", {})) as licenca, \
+         patch.object(main_qt, "MainWindow", Janela), \
+         patch.object(main_qt, "SplashScreen", side_effect=lambda on_finished, **_: QTimer.singleShot(0, on_finished)), \
+         patch.object(QMessageBox, "critical") as critica:
+        try:
+            main_qt.main(banco_sqlite_protegido_existente=banco)
+        except SystemExit:
+            licenca.assert_called_once()
+            assert len(chamadas) == 1
+            if modo == "ok":
+                assert janela is not None and janela.encerramento_confirmado
+                critica.assert_not_called()
+            else:
+                assert janela is None
+                critica.assert_called_once()
+                if modo == "ausente":
+                    assert not banco.exists()
+            print("piloto verificado")
+finally:
+    if concessao is not None:
+        concessao.fechar()
+"""
+        for modo in ("ausente", "ocupado", "ok"):
+            with self.subTest(modo=modo):
+                alvo = self.raiz / (modo + ".db")
+                resultado = subprocess.run(
+                    [sys.executable, "-B", "-W", "error::ResourceWarning", "-c",
+                     codigo, str(alvo), modo], cwd=SRC, capture_output=True,
+                    text=True, timeout=15)
+                self.assertEqual(resultado.returncode, 0, resultado.stderr)
+                self.assertIn("piloto verificado", resultado.stdout)
+                self.assertEqual(alvo.exists(), modo != "ausente")
+
     def test_quit_e_retorno_forcado_do_loop_qt_usam_o_fluxo_seguro(self):
         codigo = r"""
 import sys

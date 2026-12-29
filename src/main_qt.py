@@ -23,7 +23,15 @@ from ui.licenca_dialog import LicencaDialog
 from core.licenca import licenca_ativa
 
 
-def main():
+def main(*, banco_sqlite_protegido_existente=None):
+    """Entrada normal; argumento explícito reservado à homologação controlada.
+
+    Não é flag pública nem seleciona automaticamente outro backend.
+    A verificação de licença e o fluxo de encerramento permanecem obrigatórios.
+    """
+    opcoes_banco = ({"banco_sqlite_protegido": banco_sqlite_protegido_existente,
+                     "sqlite_somente_existente": True}
+                    if banco_sqlite_protegido_existente is not None else {})
     # Detecta se foi iniciado após atualização
     updated_flag = "--updated" in sys.argv
 
@@ -99,6 +107,7 @@ def main():
             window = MainWindow(
                 alerta_vencimento=alerta,
                 alerta_revogacao=alerta_revogacao,
+                **opcoes_banco,
             )
         except BaseException as erro:
             mostrar_falha_inicio(erro)
