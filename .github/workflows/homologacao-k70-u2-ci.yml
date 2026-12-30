@@ -1,0 +1,121 @@
+name: K70-U2B | Laboratorio TUF
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "tools/homologacao_k70_u2/**"
+      - "src/core/__init__.py"
+      - "src/core/atualizacao_autenticidade.py"
+      - ".github/workflows/homologacao-k70-u2-ci.yml"
+  push:
+    branches: [main, k70-u2b-laboratorio-tuf]
+    paths:
+      - "tools/homologacao_k70_u2/**"
+      - "src/core/__init__.py"
+      - "src/core/atualizacao_autenticidade.py"
+      - ".github/workflows/homologacao-k70-u2-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  tuf-lab:
+    name: TUF sintetico (${{ matrix.os }}, Python 3.12)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/homologacao_k70_u2/
+            /src/core/__init__.py
+            /src/core/atualizacao_autenticidade.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+          check-latest: false
+      - name: Consultar avisos publicos OSV por versao exata
+        shell: python
+        run: |
+          import json
+          import urllib.request
+          from pathlib import Path
+          lock = Path("tools/homologacao_k70_u2/requirements-lab.txt")
+          pacotes = [linha.split()[0].split("==") for linha in lock.read_text(encoding="utf-8").splitlines()
+                     if linha.strip() and not linha.startswith("#")]
+          consultas = [{"package": {"ecosystem": "PyPI", "name": nome.split("[")[0]},
+                        "version": versao} for nome, versao in pacotes]
+          if len(consultas) != 6:
+              raise SystemExit("Inventario inesperado")
+          req = urllib.request.Request("https://api.osv.dev/v1/querybatch",
+                                      data=json.dumps({"queries": consultas}).encode(),
+                                      headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as resposta:
+              resultados = json.load(resposta)["results"]
+          if len(resultados) != len(consultas):
+              raise SystemExit("Resposta OSV incompleta")
+          bloqueios = []
+          for consulta, resultado in zip(consultas, resultados):
+              if "next_page_token" in resultado:
+                  raise SystemExit("Resposta OSV paginada: revisar manualmente")
+              ids = [v["id"] for v in resultado.get("vulns", [])]
+              print(consulta["package"]["name"], consulta["version"], ids, flush=True)
+              bloqueios.extend(ids)
+          if bloqueios:
+              raise SystemExit("Avisos OSV exigem triagem: " + ", ".join(bloqueios))
+      - name: Obter wheels fixadas, instalar sem indice e executar fixtures
+        shell: python
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path
+          import platform
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import venv
+
+          if (sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12)
+                  or struct.calcsize("P") != 8):
+              raise SystemExit("Esperado CPython 3.12 x64")
+          print(sys.version, platform.machine(), flush=True)
+          lock = Path("tools/homologacao_k70_u2/requirements-lab.txt").resolve()
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as area:
+              raiz = Path(area)
+              ambiente, wheels, home = raiz / "venv", raiz / "wheels", raiz / "home"
+              wheels.mkdir()
+              home.mkdir()
+              env = {k: v for k, v in os.environ.items()
+                     if k.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "SYSTEMDRIVE"}}
+              env.update(TEMP=area, TMP=area, TMPDIR=area, HOME=str(home),
+                         USERPROFILE=str(home), PYTHONNOUSERSITE="1", PYTHONUTF8="1",
+                         PYTHONDONTWRITEBYTECODE="1")
+              venv.EnvBuilder(with_pip=True).create(ambiente)
+              py = ambiente / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+              pip = [str(py), "-I", "-B", "-m", "pip", "--isolated",
+                     "--disable-pip-version-check", "--no-input"]
+              subprocess.run([*pip, "download", "--no-cache-dir", "--only-binary=:all:",
+                              "--require-hashes", "--index-url", "https://pypi.org/simple",
+                              "-r", str(lock), "-d", str(wheels)], check=True, env=env, timeout=180)
+              for wheel in sorted(wheels.iterdir()):
+                  with wheel.open("rb") as arquivo:
+                      print(wheel.name, hashlib.file_digest(arquivo, "sha256").hexdigest(), flush=True)
+              subprocess.run([*pip, "install", "--no-cache-dir", "--no-index", "--find-links",
+                              str(wheels), "--only-binary=:all:", "--require-hashes",
+                              "-r", str(lock)], check=True, env=env, timeout=120)
+              subprocess.run([*pip, "check"], check=True, env=env, timeout=30)
+              subprocess.run([*pip, "list", "--format=freeze"], check=True, env=env, timeout=30)
+              subprocess.run([str(py), "-B", "-W", "error::ResourceWarning",
+                              "-m", "unittest", "-v", "tools.homologacao_k70_u2.ensaios"],
+                             check=True, env=env, timeout=120)
