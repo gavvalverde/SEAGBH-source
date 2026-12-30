@@ -42,8 +42,9 @@ class Repositorio:
         self.bootstrap = self.raiz(1, self.raizes, self.raizes[:2])
         self.publicacoes = {}
 
-    def raiz(self, versao, chaves, assinantes):
-        root = Root(version=versao, expires=self.validade, consistent_snapshot=True)
+    def raiz(self, versao, chaves, assinantes, *, validade=None):
+        root = Root(version=versao, expires=validade if validade is not None else self.validade,
+                    consistent_snapshot=True)
         for signer in chaves:
             root.add_key(signer.public_key, "root")
         root.roles["root"].threshold = 2
@@ -126,10 +127,26 @@ class LaboratorioTufTest(unittest.TestCase):
         self.repo.publicar(expirar="targets")
         self.recusar(exceptions.ExpiredMetadataError)
 
-    def test_mistura_de_targets(self):
+    def test_targets_acima_do_comprimento_assinado(self):
         url = METADADOS + "1.targets.json"
         self.repo.publicacoes[url] += b" "
-        self.recusar(exceptions.RepositoryError)
+        self.recusar(exceptions.DownloadLengthMismatchError)
+
+    def test_mistura_de_targets_validamente_assinado_com_mesmo_comprimento(self):
+        url = METADADOS + "1.targets.json"
+        original = self.repo.publicacoes[url]
+        # Outra publicação autêntica do mesmo papel e versão, mas não a
+        # publicação cujo hash foi assinado pelo snapshot original.
+        self.repo.publicar(custom=dict(CUSTOM, sequencia=9))
+        alternativo = self.repo.publicacoes[url]
+        self.assertEqual(len(alternativo), len(original))
+        self.assertNotEqual(alternativo, original)
+        # Reconstrói a cadeia original, conservando apenas targets alternativo.
+        self.repo.publicar()
+        self.assertEqual(self.repo.publicacoes[url], original)
+        self.repo.publicacoes[url] = alternativo
+        self.recusar(exceptions.LengthOrHashMismatchError)
+        self.assertNotIn(self.repo.url_alvo, self.transporte.consultas)
 
     def test_bytes_adulterados_mesmo_comprimento(self):
         self.repo.publicacoes[self.repo.url_alvo] = b"x" * len(CONTEUDO)
@@ -157,6 +174,18 @@ class LaboratorioTufTest(unittest.TestCase):
         self.repo.publicacoes[METADADOS + "2.root.json"] = self.repo.raiz(
             2, novas, self.repo.raizes[:1] + novas[:2])
         self.recusar(exceptions.RepositoryError)
+
+    def test_rotacao_sem_limiar_novo(self):
+        novas = [CryptoSigner.generate_ed25519() for _ in range(3)]
+        self.repo.publicacoes[METADADOS + "2.root.json"] = self.repo.raiz(
+            2, novas, self.repo.raizes[:2] + novas[:1])
+        self.recusar(exceptions.UnsignedMetadataError)
+
+    def test_raiz_expirada_sem_rotacao(self):
+        self.repo.bootstrap = self.repo.raiz(
+            1, self.repo.raizes, self.repo.raizes[:2],
+            validade=self.repo.agora - timedelta(days=1))
+        self.recusar(exceptions.ExpiredMetadataError)
 
     def test_rollback_timestamp_com_cache_da_mesma_fixture(self):
         antigo = dict(self.repo.publicacoes)
