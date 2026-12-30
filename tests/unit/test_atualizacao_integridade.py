@@ -714,5 +714,151 @@ os._exit(42)
         self.assertEqual(journal.read_bytes(), b"fixture")
 
 
+class AncoraAutenticidadeTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_autenticidade as c
+        from core import atualizacao_transacao as t
+        from core import atualizacao_diario as d
+        from core import atualizacao_ancora as a
+        self.c, self.t, self.d, self.a = c, t, d, a
+        self.pasta = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.arquivo = self.pasta / "estado-atualizacao.sqlite3"
+        self.escopo = c.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64")
+        self.caminho = "estavel/windows/amd64/equipalvo.exe"
+        self.anterior = t.IdentidadeBytes(10, "a" * 64)
+        self.estado = t.EstadoTransacao(c.PisoAtualizacao(self.escopo, 7), self.caminho,
+                                       self.anterior)
+        self.alvo = c.AlvoCandidato(self.escopo, self.caminho, 8, 20, "b" * 64)
+        self.diario = d.DiarioAtualizacao(self.pasta, self.escopo, self.caminho)
+        self.inicial = self.diario.inicializar(self.estado)
+        self.inscricao = "1" * 32
+
+    def comparar(self, local, remoto):
+        return self.a.comparar_ancora(self.inscricao, local,
+                                      self.a.AncoraObservada(self.inscricao, remoto))
+
+    def preparar(self):
+        return self.diario.preparar(self.inicial, self.alvo)
+
+    def test_marco_estavel_e_vinculado_ao_estado(self):
+        import sqlite3
+        from contextlib import closing
+        a = self.diario.marco()
+        self.assertEqual(a.revisao, 0)
+        self.assertEqual(a.piso, self.estado.piso)
+        self.assertEqual(a.caminho, self.caminho)
+        with closing(sqlite3.connect(self.arquivo)) as db:
+            db.execute("VACUUM")
+        reaberto = self.d.DiarioAtualizacao(self.pasta, self.escopo, self.caminho)
+        self.assertEqual(reaberto.marco(), a)
+        self.assertIs(self.comparar(a, a), self.a.ComparacaoAncora.COINCIDENTE)
+
+    def test_digest_canonico_com_vetor_conhecido(self):
+        from hashlib import sha256
+        linha = b'[0,"bootstrap","","[[\\"equipalvo\\",\\"estavel\\",\\"windows\\",\\"amd64\\"],\\"estavel/windows/amd64/equipalvo.exe\\",7,[10,\\"' + b'a' * 64 + b'\\"]]"]\n'
+        esperado = sha256(b"equipalvo:diario:v1\n" + linha).hexdigest()
+        self.assertEqual(self.diario.marco().sha256_historico, esperado)
+
+    def test_restauracao_de_banco_antigo_detectada(self):
+        antigo = self.arquivo.read_bytes()
+        self.preparar()
+        externo = self.diario.marco()
+        self.arquivo.write_bytes(antigo)
+        local = self.diario.marco()
+        self.assertEqual(local.revisao, 0)
+        self.assertEqual(local.piso.sequencia, 7)
+        self.assertIs(self.comparar(local, externo), self.a.ComparacaoAncora.LOCAL_ANTERIOR)
+
+    def test_truncamento_valido_detectado_apos_rollback(self):
+        import sqlite3
+        from contextlib import closing
+        p = self.preparar()
+        o = self.t.ObservacaoArquivos(self.anterior, None, None)
+        f = self.diario.encerrar(p, p.estado.pendente, o, confirmar_candidato=False)
+        externo = self.diario.marco()
+        with closing(sqlite3.connect(self.arquivo)) as db, db:
+            db.execute("DELETE FROM eventos WHERE revisao=2")
+        local = self.diario.marco()
+        self.assertEqual(local.piso, f.estado.piso)
+        self.assertIs(self.comparar(local, externo), self.a.ComparacaoAncora.LOCAL_ANTERIOR)
+
+    def test_mesma_revisao_piso_e_estado_com_historico_diferente(self):
+        from uuid import UUID
+        with tempfile.TemporaryDirectory() as pasta:
+            outro = self.d.DiarioAtualizacao(Path(pasta), self.escopo, self.caminho)
+            inicial = outro.inicializar(self.estado)
+            o = self.t.ObservacaoArquivos(self.anterior, None, None)
+            with patch.object(self.d, "uuid4", return_value=UUID(hex="2" * 32)):
+                p = self.preparar()
+            with patch.object(self.d, "uuid4", return_value=UUID(hex="3" * 32)):
+                q = outro.preparar(inicial, self.alvo)
+            f = self.diario.encerrar(p, p.estado.pendente, o, confirmar_candidato=False)
+            g = outro.encerrar(q, q.estado.pendente, o, confirmar_candidato=False)
+            self.assertEqual(f, g)
+            local, remoto = self.diario.marco(), outro.marco()
+            self.assertNotEqual(local.sha256_historico, remoto.sha256_historico)
+            self.assertIs(self.comparar(local, remoto), self.a.ComparacaoAncora.HISTORICO_DIVERGENTE)
+
+    def test_local_adiantado_nao_e_aprovado(self):
+        antigo = self.diario.marco()
+        self.preparar()
+        self.assertIs(self.comparar(self.diario.marco(), antigo),
+                      self.a.ComparacaoAncora.LOCAL_ADIANTADO)
+
+    def test_ancora_indisponivel_nao_e_bootstrap(self):
+        local = self.diario.marco()
+        self.assertIs(self.a.comparar_ancora(self.inscricao, local, None),
+                      self.a.ComparacaoAncora.INDISPONIVEL)
+        self.assertEqual(self.diario.marco(), local)
+
+    def test_vinculo_escopo_e_caminho_incorretos(self):
+        from dataclasses import replace
+        local = self.diario.marco()
+        c = self.a.ComparacaoAncora
+        self.assertIs(self.a.comparar_ancora(self.inscricao, local,
+                       self.a.AncoraObservada("2" * 32, local)), c.VINCULO_DIVERGENTE)
+        outro = self.c.EscopoAtualizacao("equipalvo", "beta", "windows", "amd64")
+        self.assertIs(self.comparar(local, replace(local, piso=self.c.PisoAtualizacao(outro, 7))),
+                      c.VINCULO_DIVERGENTE)
+        self.assertIs(self.comparar(local, replace(local, caminho="outro.exe")), c.VINCULO_DIVERGENTE)
+
+    def test_mesma_revisao_piso_ou_hash_divergente(self):
+        from dataclasses import replace
+        local = self.diario.marco()
+        c = self.a.ComparacaoAncora
+        self.assertIs(self.comparar(local, replace(local, piso=self.c.PisoAtualizacao(self.escopo, 8))),
+                      c.HISTORICO_DIVERGENTE)
+        self.assertIs(self.comparar(local, replace(local, sha256_historico="f" * 64)),
+                      c.HISTORICO_DIVERGENTE)
+
+    def test_entradas_invalidas(self):
+        from dataclasses import replace
+        local = self.diario.marco()
+        for campos in ({"revisao": True}, {"revisao": -1}, {"revisao": 2**63},
+                       {"piso": None}, {"caminho": "../x"}, {"sha256_historico": "g" * 64}):
+            with self.subTest(campos=campos), self.assertRaises(self.a.ErroAncoraAtualizacao):
+                replace(local, **campos)
+        for ident in (None, False, "0" * 32, "A" * 32, "a" * 31):
+            with self.subTest(ident=ident), self.assertRaises(self.a.ErroAncoraAtualizacao):
+                self.a.AncoraObservada(ident, local)
+        with self.assertRaises(self.a.ErroAncoraAtualizacao):
+            self.a.comparar_ancora(self.inscricao, local, local)
+
+    def test_historico_invalido_nao_emite_marco(self):
+        import sqlite3
+        from contextlib import closing
+        self.preparar()
+        with closing(sqlite3.connect(self.arquivo)) as db, db:
+            db.execute("UPDATE eventos SET dados=? WHERE revisao=1", ('[7,20,"' + "b"*64 + '"]',))
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^historico_invalido$"):
+            self.diario.marco()
+
+    def test_arquivo_ausente_nao_emite_marco(self):
+        self.arquivo.unlink()
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^ausente$"):
+            self.diario.marco()
+        self.assertFalse(self.arquivo.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
