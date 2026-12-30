@@ -35,10 +35,10 @@ def _caminho(pasta):
     return PureWindowsPath(texto)
 
 
-def _validar_objeto(tipo, atributos, links, tamanho, *, diretorio):
+def _validar_objeto(tipo, atributos, links, tamanho, *, diretorio, vazio=True):
     if (tipo != 1 or atributos & 0x400  # FILE_TYPE_DISK, REPARSE_POINT
             or bool(atributos & 0x10) != diretorio
-            or (not diretorio and (links != 1 or tamanho != 0))):
+            or (not diretorio and (links != 1 or (vazio and tamanho != 0)))):
         raise ErroTravaAtualizacao("objeto")
 
 
@@ -99,6 +99,7 @@ class _Windows:
         self._fechar = api(kernel, "CloseHandle", BOOL, HANDLE)
         self._info = api(kernel, "GetFileInformationByHandle", BOOL, HANDLE, POINTER(Info))
         self._tipo = api(kernel, "GetFileType", DWORD, HANDLE)
+        self._atributos = api(kernel, "GetFileAttributesW", DWORD, LPCWSTR)
         self._nome = api(kernel, "GetFinalPathNameByHandleW", DWORD, HANDLE,
                          LPWSTR, DWORD, DWORD)
         ptr = POINTER(c_void_p)
@@ -113,7 +114,7 @@ class _Windows:
         acesso = 0x20080 if diretorio else 0x80020000
         if diretorio and estabilizar:
             acesso |= 1  # FILE_LIST_DIRECTORY, participa das regras de share.
-        compartilhamento = 3 if diretorio else 0  # nunca FILE_SHARE_DELETE
+        compartilhamento = 3 if diretorio or estabilizar else 0  # nunca FILE_SHARE_DELETE
         flags = 0x00200000 | (0x02000000 if diretorio else 0)
         h = self._abrir(str(caminho), acesso, compartilhamento, None, 3, flags, None)
         if h is None or h == c_void_p(-1).value:
@@ -125,14 +126,23 @@ class _Windows:
             if not self._fechar(h):
                 raise ErroTravaAtualizacao("fechamento")
 
-    def identidade(self, h, *, diretorio):
+    def identidade(self, h, *, diretorio, vazio=True):
         from ctypes import byref
         info = self._Info()
         if not self._info(h, byref(info)):
             raise ErroTravaAtualizacao("informacao")
         _validar_objeto(self._tipo(h), info.atributos, info.links,
-                        (info.alto << 32) | info.baixo, diretorio=diretorio)
+                        (info.alto << 32) | info.baixo, diretorio=diretorio, vazio=vazio)
         return info.volume, (info.id_alto << 32) | info.id_baixo
+
+    def ausente(self, nome):
+        from ctypes import get_last_error
+        atributos = self._atributos(nome)
+        if atributos != 0xFFFFFFFF:
+            return False
+        if get_last_error() == 2:  # ERROR_FILE_NOT_FOUND, nao PATH_NOT_FOUND
+            return True
+        raise ErroTravaAtualizacao("atributos")
 
     def nome(self, h):
         from ctypes import create_unicode_buffer
@@ -204,21 +214,24 @@ def adquirir(pasta):
             yield
 
 
-def _filhos(win, pilha, nome, volume, partes, sid):
+def _filhos(win, pilha, nome, volume, partes, sid, *, identidades=None):
     """Prefixo já aberto e validado; cada segmento é inspecionado e mantido."""
     for i, parte in enumerate(partes):
         nome = nome.rstrip("\\") + "\\" + parte
         h = pilha.enter_context(win.abrir(nome, diretorio=True, estabilizar=True))
-        if win.identidade(h, diretorio=True)[0] != volume:
+        identidade = win.identidade(h, diretorio=True)
+        if identidade[0] != volume:
             raise ErroTravaAtualizacao("volume")
         if win.nome(h) != nome:
             raise ErroTravaAtualizacao("nome_final")
         win.validar_acl(h, sid, diretorio=True, ancestral=i < len(partes) - 1)
+        if identidades is not None:
+            identidades.append(identidade[1])
     return nome
 
 
 @contextmanager
-def adquirir_cadeia(pasta):
+def _cadeia(pasta):
     """Ensaio de cadeia NTFS e trava; devolve nome GUID, não autorização.
 
     Diretório e trava existentes, nomes canônicos e ancestrais acessíveis.
@@ -243,12 +256,22 @@ def adquirir_cadeia(pasta):
         except OSError:
             raise ErroTravaAtualizacao("volume_ou_identidade") from None
         win.validar_acl(raiz, sid, diretorio=True, ancestral=True)
-        nome = _filhos(win, pilha, nome, volume, caminho.parts[1:], sid)
+        identidades = []
+        nome = _filhos(win, pilha, nome, volume, caminho.parts[1:], sid,
+                       identidades=identidades)
         arquivo = nome + "\\" + _NOME
         h = pilha.enter_context(win.abrir(arquivo, diretorio=False))
-        if win.identidade(h, diretorio=False)[0] != volume:
+        trava = win.identidade(h, diretorio=False)
+        if trava[0] != volume:
             raise ErroTravaAtualizacao("volume")
         if win.nome(h) != arquivo:
             raise ErroTravaAtualizacao("nome_final")
         win.validar_acl(h, sid, diretorio=False)
+        yield win, nome, sid, volume, identidades[-1], trava[1]
+
+
+@contextmanager
+def adquirir_cadeia(pasta):
+    """Interface B2A preservada; nome utilizavel apenas durante o contexto."""
+    with _cadeia(pasta) as (_, nome, *_):
         yield nome

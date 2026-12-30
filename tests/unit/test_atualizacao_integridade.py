@@ -1178,5 +1178,251 @@ class CadeiaAutenticidadeWindowsTest(unittest.TestCase):
                 self.assertEqual(self.win.nome(outro), nome)
 
 
+class ArmazenamentoAutenticidadeTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_armazenamento as a
+        from core import atualizacao_trava as t
+        self.a, self.t = a, t
+        self.nome = "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\privada"
+        self.sid = "S-1-5-21-1-2-3-1001"
+        self.identidade = a.IdentidadeArmazenamento(self.nome, self.sid, 7, 11, 12, 13)
+
+    def test_identidade_exige_tipos_e_objetos_distintos(self):
+        from dataclasses import replace
+        for campos in ({"volume": True}, {"volume": 2**32}, {"diretorio": 0},
+                       {"trava": 11}, {"diario": 2**64}, {"sid": ""},
+                       {"nome": "C:\\privada"}, {"nome": self.nome + "\\..\\outra"}):
+            with self.subTest(campos=campos), self.assertRaises(self.t.ErroTravaAtualizacao):
+                replace(self.identidade, **campos)
+
+    def test_uri_guid_preserva_nome_literal_e_modo_rw(self):
+        from pathlib import PureWindowsPath
+        from urllib.parse import unquote
+        diario = object.__new__(self.a._DiarioGUID)
+        diario._arquivo = PureWindowsPath(self.nome + "\\estado-atualizacao.sqlite3")
+        uri = diario._uri()
+        self.assertTrue(uri.startswith("file:%5C%5C%3F%5C"))
+        self.assertEqual(uri.count("?"), 1)
+        nome, parametros = uri[5:].split("?")
+        self.assertEqual(unquote(nome), str(diario._arquivo))
+        self.assertEqual(parametros, "mode=rw")
+
+    def test_auxiliares_ou_falha_de_inspecao_recusados(self):
+        win = Mock()
+        arquivo = self.nome + "\\estado-atualizacao.sqlite3"
+        win.ausente.return_value = True
+        self.a._sem_auxiliares(win, arquivo)
+        self.assertEqual([c.args[0] for c in win.ausente.call_args_list],
+                         [arquivo + s for s in ("-journal", "-wal", "-shm")])
+        for sufixo in ("-journal", "-wal", "-shm"):
+            win.ausente.side_effect = lambda n: not n.endswith(sufixo)
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^auxiliar_existente$"):
+                self.a._sem_auxiliares(win, arquivo)
+        win.ausente.side_effect = self.t.ErroTravaAtualizacao("atributos")
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^atributos$"):
+            self.a._sem_auxiliares(win, arquivo)
+
+    def test_identidade_divergente_nao_abre_sqlite(self):
+        from contextlib import contextmanager
+        from dataclasses import replace
+        identidade = self.identidade
+
+        @contextmanager
+        def objetos(*_):
+            yield identidade, Mock()
+
+        with patch.object(self.a, "_objetos", objetos), patch.object(self.a, "_DiarioGUID") as diario:
+            for campos in ({"diretorio": 21}, {"trava": 22}, {"diario": 23},
+                           {"volume": 8}, {"sid": self.sid + "2"},
+                           {"nome": self.nome + "2"}):
+                with self.subTest(campos=campos), self.assertRaisesRegex(
+                        self.t.ErroTravaAtualizacao, "^vinculo_armazenamento$"):
+                    with self.a._sessao_objetos((), replace(identidade, **campos), None, None):
+                        self.fail("vinculo divergente")
+            diario.assert_not_called()
+
+    def test_sessao_verifica_antes_depois_e_invalida_em_falha(self):
+        eventos = []
+        diario = Mock()
+        diario.ler.side_effect = lambda: eventos.append("ler") or 1
+        conferir = Mock(side_effect=lambda: eventos.append("conferir"))
+        s = self.a._SessaoDiario(diario, conferir)
+        self.assertEqual(s.ler(), 1)
+        self.assertEqual(eventos, ["conferir", "ler", "conferir"])
+        conferir.side_effect = [None, self.t.ErroTravaAtualizacao("auxiliar_existente")]
+        diario.preparar.return_value = "commit"
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^auxiliar_existente$"):
+            s.preparar(None, None)
+        diario.preparar.assert_called_once()
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^sessao$"):
+            s.ler()
+        diario.ler.assert_called_once()
+
+    def test_sessao_nao_escapa_contexto_nem_aceita_outra_thread(self):
+        from contextlib import contextmanager
+        identidade = self.identidade
+
+        @contextmanager
+        def objetos(*_):
+            yield identidade, Mock()
+
+        with patch.object(self.a, "_objetos", objetos), patch.object(self.a, "_DiarioGUID") as diario:
+            with self.a._sessao_objetos((), identidade, None, None) as s:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^sessao$"):
+                        pool.submit(s.ler).result()
+                self.assertFalse(hasattr(s, "inicializar"))
+                s.ler()
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^sessao$"):
+                s.ler()
+            diario.return_value.ler.assert_called_once()
+
+
+    def test_fluxo_publico_exige_inscricao_e_mantem_contextos(self):
+        from contextlib import contextmanager
+        eventos = []
+        identidade = self.identidade
+
+        @contextmanager
+        def cadeia(pasta):
+            eventos.append("cadeia")
+            try:
+                yield (pasta,)
+            finally:
+                eventos.append("fecha_cadeia")
+
+        @contextmanager
+        def objetos(*_):
+            eventos.append("objetos")
+            try:
+                yield identidade, Mock()
+            finally:
+                eventos.append("fecha_objetos")
+
+        with patch.object(self.t, "_cadeia", cadeia), patch.object(self.a, "_objetos", objetos), \
+                patch.object(self.a, "_DiarioGUID") as diario:
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^vinculo_armazenamento$"):
+                with self.a.abrir_diario(None, None, None, None):
+                    self.fail("sem inscricao")
+            self.assertEqual(eventos, [])
+            self.assertEqual(self.a.observar_identidade("pasta"), identidade)
+            diario.assert_not_called()
+            self.assertEqual(eventos, ["cadeia", "objetos", "fecha_objetos", "fecha_cadeia"])
+            eventos.clear()
+            with self.a.abrir_diario("pasta", identidade, None, None) as s:
+                s.ler()
+                self.assertEqual(eventos, ["cadeia", "objetos"])
+            self.assertEqual(eventos, ["cadeia", "objetos", "fecha_objetos", "fecha_cadeia"])
+
+
+@unittest.skipUnless(os.name == "nt", "Armazenamento protegido exclusivo do Windows")
+class ArmazenamentoAutenticidadeWindowsTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_armazenamento as a
+        from core import atualizacao_trava as t
+        from core import _acl_historico_windows as acl
+        from core import atualizacao_autenticidade as c
+        from core import atualizacao_transacao as m
+        from core import atualizacao_diario as d
+        self.a, self.t, self.c, self.m, self.d = a, t, c, m, d
+        self.win = t._Windows()
+        self.sid = acl.operador()
+        self.pasta = Path(self.enterContext(tempfile.TemporaryDirectory())) / "privada"
+        acl.criar_privado(self.pasta, self.sid)
+        self.lock = self.pasta / "atualizacao.lock"
+        self.lock.touch(exist_ok=False)
+        self.arquivo = self.pasta / "estado-atualizacao.sqlite3"
+        self.escopo = c.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64")
+        self.caminho = "estavel/windows/amd64/equipalvo.exe"
+        self.anterior = m.IdentidadeBytes(10, "a" * 64)
+        self.estado = m.EstadoTransacao(c.PisoAtualizacao(self.escopo, 7), self.caminho,
+                                       self.anterior)
+        self.alvo = c.AlvoCandidato(self.escopo, self.caminho, 8, 20, "b" * 64)
+        self.diario = d.DiarioAtualizacao(self.pasta, self.escopo, self.caminho)
+        self.inicial = self.diario.inicializar(self.estado)
+
+    def cadeia(self, pilha):
+        w = self.win
+        h = pilha.enter_context(w.abrir(self.pasta, diretorio=True, estabilizar=True))
+        v, i = w.identidade(h, diretorio=True)
+        w.validar_acl(h, self.sid, diretorio=True)
+        nome = w.nome(h)
+        l = pilha.enter_context(w.abrir(nome + "\\atualizacao.lock", diretorio=False))
+        vl, il = w.identidade(l, diretorio=False)
+        self.assertEqual(vl, v)
+        w.validar_acl(l, self.sid, diretorio=False)
+        return w, nome, self.sid, v, i, il
+
+    def test_sqlite_real_por_guid_com_handle_retido_e_journal_legitimo(self):
+        from contextlib import ExitStack
+        with ExitStack() as pilha:
+            cadeia = self.cadeia(pilha)
+            with self.a._objetos(*cadeia) as (identidade, _):
+                pass
+            with self.a._sessao_objetos(cadeia, identidade, self.escopo, self.caminho) as s:
+                self.assertEqual(s.ler(), self.inicial)
+                self.assertEqual(s.marco().revisao, 0)
+                with self.assertRaises(OSError):
+                    self.arquivo.rename(self.pasta / "movido.sqlite3")
+                p = s.preparar(self.inicial, self.alvo)
+                o = self.m.ObservacaoArquivos(self.anterior, None, None)
+                f = s.encerrar(p, p.estado.pendente, o, confirmar_candidato=False)
+                self.assertEqual(f.estado.piso.sequencia, 8)
+                self.assertEqual(s.marco().revisao, 2)
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^sessao$"):
+                s.ler()
+        self.assertEqual(self.diario.ler(), f)
+        self.assertFalse(self.arquivo.with_name(self.arquivo.name + "-journal").exists())
+
+    def test_hardlink_e_journal_residual_recusados_sem_modificacao(self):
+        from contextlib import ExitStack
+        alias = self.pasta / "alias.sqlite3"
+        os.link(self.arquivo, alias)
+        with ExitStack() as pilha, self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^objeto$"):
+            with self.a._objetos(*self.cadeia(pilha)):
+                self.fail("hardlink")
+        alias.unlink()
+        for sufixo in ("-journal", "-wal", "-shm"):
+            auxiliar = self.arquivo.with_name(self.arquivo.name + sufixo)
+            auxiliar.write_bytes(b"fixture")
+            with ExitStack() as pilha, self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^auxiliar_existente$"):
+                with self.a._objetos(*self.cadeia(pilha)):
+                    self.fail("auxiliar residual")
+            self.assertEqual(auxiliar.read_bytes(), b"fixture")
+            auxiliar.unlink()
+        self.assertEqual(self.diario.ler(), self.inicial)
+
+    def test_banco_substituido_por_copia_identica_recusado(self):
+        from contextlib import ExitStack
+        with ExitStack() as pilha, self.a._objetos(*self.cadeia(pilha)) as (identidade, _):
+            pass
+        # Manter original vivo, garantindo file ID distinto da copia.
+        original = self.pasta / "original.sqlite3"
+        self.arquivo.rename(original)
+        self.arquivo.write_bytes(original.read_bytes())
+        with ExitStack() as pilha, self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^vinculo_armazenamento$"):
+            with self.a._sessao_objetos(self.cadeia(pilha), identidade, self.escopo, self.caminho):
+                self.fail("banco substituido")
+        self.assertEqual(self.diario.ler(), self.inicial)
+
+    def test_acl_real_ampliada_no_diario_recusada(self):
+        from contextlib import ExitStack
+        import subprocess
+        r = subprocess.run(["icacls", str(self.arquivo), "/grant", "*S-1-1-0:(R)"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with ExitStack() as pilha, self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^acl$"):
+            with self.a._objetos(*self.cadeia(pilha)):
+                self.fail("DACL ampla")
+
+    def test_diario_ausente_nao_criado(self):
+        from contextlib import ExitStack
+        self.arquivo.unlink()
+        with ExitStack() as pilha, self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^abertura$"):
+            with self.a._objetos(*self.cadeia(pilha)):
+                self.fail("diario ausente")
+        self.assertFalse(self.arquivo.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
