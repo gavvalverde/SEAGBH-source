@@ -1,6 +1,7 @@
 """K70-U2C2: diário SQLite experimental, sem proteção física ou instalação."""
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from .atualizacao_autenticidade import (
     AlvoCandidato, EscopoAtualizacao, PisoAtualizacao, _caminho_alvo, _inteiro,
 )
 from . import atualizacao_transacao as modelo
+from .atualizacao_ancora import MarcoDiario
 
 _NOME = "estado-atualizacao.sqlite3"
 _APLICACAO = 0x45515532
@@ -149,7 +151,7 @@ class DiarioAtualizacao:
             leitura, _ = self._reler(db)
         return leitura
 
-    def _reler(self, db):
+    def _reler(self, db, *, resumo=None):
         if (db.execute("PRAGMA application_id").fetchone() != (_APLICACAO,)
                 or db.execute("PRAGMA user_version").fetchone() != (_VERSAO,)):
             raise ErroDiarioAtualizacao("versao_ou_aplicacao")
@@ -191,6 +193,8 @@ class DiarioAtualizacao:
                                              confirmar_candidato=confirmar)
                 else:
                     raise ValueError("evento")
+                if resumo is not None:
+                    resumo.update(_json([numero, tipo, ident, dados]).encode("ascii") + b"\n")
                 revisao = numero
             if estado is None:
                 raise ValueError("ausente")
@@ -214,6 +218,18 @@ class DiarioAtualizacao:
         with self._transacao(escrita=False) as db:
             leitura, _ = self._reler(db)
         return leitura
+
+    def marco(self):
+        """Resumo canônico de todos os eventos validados no mesmo snapshot.
+
+        Não prova autenticidade do armazenamento ou frescor de âncora externa.
+        """
+        resumo = sha256(b"equipalvo:diario:v1\n")
+        with self._transacao(escrita=False) as db:
+            leitura, _ = self._reler(db, resumo=resumo)
+            resultado = MarcoDiario(leitura.revisao, leitura.estado.piso,
+                                    leitura.estado.caminho, resumo.hexdigest())
+        return resultado
 
     def preparar(self, esperado, candidato):
         with self._transacao(escrita=True) as db:
