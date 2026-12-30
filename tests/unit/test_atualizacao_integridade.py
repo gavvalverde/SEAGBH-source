@@ -1867,5 +1867,130 @@ os._exit(42)
         self.assertEqual(residuo.read_bytes(), journal)
 
 
+class EvidenciaRecuperacaoTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_recuperacao_diario as r
+        from core import atualizacao_ancora as a
+        from core import atualizacao_armazenamento as ar
+        from core import atualizacao_autenticidade as c
+        from core import atualizacao_captura as cap
+        from struct import pack
+        self.r, self.a, self.c, self.cap = r, a, c, cap
+        self.inscricao = "1" * 32
+        self.escopo = c.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64")
+        self.caminho = "estavel/windows/amd64/equipalvo.exe"
+        self.identidade = ar.IdentidadeArmazenamento(
+            "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\privada",
+            "S-1-5-21-1-2-3-1001", 7, 11, 12, 13)
+        banco = b"SQLite format 3\x00" + b"\x02\x00\x01\x01" + bytes(492)
+        journal = bytes.fromhex("d9d505f920a163d7") + pack(">5I", 1, 5, 1, 512, 512)
+        journal += bytes(484) + pack(">I", 1) + bytes(512) + pack(">I", 5)
+        self.captura = cap.CapturaDiario(self.identidade, 14, banco, journal)
+        self.evidencia = self.vincular()
+        self.marco = a.MarcoDiario(2, c.PisoAtualizacao(self.escopo, 8), self.caminho, "a" * 64)
+        self.ancora = a.AncoraObservada(self.inscricao, self.marco)
+        self.recuperado = r.MarcoRecuperadoVinculado(self.evidencia.sha256_evidencia, self.marco)
+
+    def argumentos(self):
+        return dict(inscricao=self.inscricao, identidade_esperada=self.identidade,
+                    escopo=self.escopo, caminho=self.caminho, captura=self.captura)
+
+    def vincular(self, **alteracoes):
+        args = self.argumentos()
+        args.update(alteracoes)
+        return self.r.vincular_captura(**args)
+
+    def avaliar(self, **alteracoes):
+        args = self.argumentos()
+        args.update(sha256_esperado=self.evidencia.sha256_evidencia,
+                    identidade_depois=self.identidade, ancora_antes=self.ancora,
+                    ancora_depois=self.ancora, recuperado=self.recuperado)
+        args.update(alteracoes)
+        return self.r.avaliar_evidencias(**args)
+
+    def test_vetor_canonico_e_concordancia(self):
+        self.assertEqual(self.vincular(), self.evidencia)
+        self.assertEqual(self.evidencia.sha256_evidencia,
+                         "09eeef679f40cf023a0b158788748466c17f2729c1b731de8d6ee3802550d27a")
+        self.assertEqual(self.evidencia.estrutura.sha256_banco, self.captura.sha256_banco)
+        self.assertEqual(self.evidencia.estrutura.sha256_journal, self.captura.sha256_journal)
+        self.assertIs(self.avaliar(), self.r.ResultadoRecuperacaoDiario.COINCIDENTE)
+
+    def test_troca_de_bytes_validos_ou_id_journal(self):
+        from dataclasses import replace
+        banco = self.captura.banco[:-1] + b"\x01"
+        journal = bytearray(self.captura.journal)
+        journal[517] ^= 1  # byte fora da amostra do checksum SQLite
+        for outra in (replace(self.captura, banco=banco),
+                      replace(self.captura, journal=bytes(journal)),
+                      replace(self.captura, id_journal=15)):
+            with self.subTest(outra=outra):
+                nova = self.vincular(captura=outra)
+                self.assertNotEqual(nova.sha256_evidencia, self.evidencia.sha256_evidencia)
+                self.assertIs(self.avaliar(captura=outra), self.r.ResultadoRecuperacaoDiario.VINCULO_DIVERGENTE)
+                self.assertIs(self.avaliar(captura=outra, sha256_esperado=nova.sha256_evidencia),
+                              self.r.ResultadoRecuperacaoDiario.VINCULO_DIVERGENTE)
+
+    def test_identidade_inscricao_escopo_e_caminho_participam_do_digest(self):
+        from dataclasses import replace
+        outra = replace(self.identidade, diario=19)
+        for args in (dict(identidade_esperada=outra, captura=replace(self.captura, identidade=outra)),
+                     dict(inscricao="2" * 32), dict(caminho="outro.exe"),
+                     dict(escopo=replace(self.escopo, canal="beta"))):
+            with self.subTest(args=args):
+                self.assertNotEqual(self.vincular(**args).sha256_evidencia, self.evidencia.sha256_evidencia)
+                self.assertIs(self.avaliar(**args), self.r.ResultadoRecuperacaoDiario.VINCULO_DIVERGENTE)
+
+    def test_referencia_e_relatorio_divergentes(self):
+        from dataclasses import replace
+        r = self.r.ResultadoRecuperacaoDiario
+        self.assertIs(self.avaliar(sha256_esperado="0" * 64), r.VINCULO_DIVERGENTE)
+        self.assertIs(self.avaliar(recuperado=replace(self.recuperado, sha256_evidencia="b" * 64)),
+                      r.VINCULO_DIVERGENTE)
+        self.assertIs(self.avaliar(recuperado=None), r.SEM_MARCO)
+
+    def test_c1_permanece_obrigatorio_apos_vinculacao(self):
+        from dataclasses import replace
+        r = self.r.ResultadoRecuperacaoDiario
+        self.assertIs(self.avaliar(identidade_depois=None), r.VINCULO_DIVERGENTE)
+        self.assertIs(self.avaliar(ancora_depois=None), r.ANCORA_INDISPONIVEL)
+        adiantada = replace(self.ancora, marco=replace(self.marco, revisao=3))
+        self.assertIs(self.avaliar(ancora_depois=adiantada), r.ANCORA_ALTERADA)
+        self.assertIs(self.avaliar(ancora_antes=adiantada, ancora_depois=adiantada), r.LOCAL_ANTERIOR)
+        outro = replace(self.recuperado, marco=replace(self.marco, sha256_historico="b" * 64))
+        self.assertIs(self.avaliar(recuperado=outro), r.HISTORICO_DIVERGENTE)
+
+    def test_ancora_e_marco_coincidentes_fora_do_escopo_recusados(self):
+        from dataclasses import replace
+        marco = replace(self.marco, caminho="outro.exe")
+        ancora = replace(self.ancora, marco=marco)
+        self.assertIs(self.avaliar(ancora_antes=ancora, ancora_depois=ancora,
+                                  recuperado=replace(self.recuperado, marco=marco)),
+                      self.r.ResultadoRecuperacaoDiario.VINCULO_DIVERGENTE)
+
+    def test_recusa_estrutura_invalida_mesmo_com_referencia_e_marco_validos(self):
+        from dataclasses import replace
+        from core.atualizacao_journal import ErroJournal
+        for journal in (self.captura.journal[:-1], self.captura.journal + b"\x00"):
+            with self.assertRaises(ErroJournal):
+                self.avaliar(captura=replace(self.captura, journal=journal))
+        with self.assertRaises(ErroJournal):
+            self.avaliar(captura=replace(self.captura, banco=bytearray(self.captura.banco)))
+
+    def test_tipos_e_ids_invalidos(self):
+        from dataclasses import replace
+        for args in (dict(inscricao="0" * 32), dict(captura=None), dict(escopo={}),
+                     dict(caminho="../outro"), dict(identidade_esperada=None),
+                     dict(sha256_esperado=None), dict(recuperado=self.marco),
+                     dict(ancora_antes={}), dict(identidade_depois=False)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.avaliar(**args)
+        for ident in (True, 0, 11, 12, 13, 2**64):
+            with self.assertRaisesRegex(ValueError, "^vinculo_captura$"):
+                self.vincular(captura=replace(self.captura, id_journal=ident))
+        with self.assertRaisesRegex(ValueError, "^marco_vinculado$"):
+            self.r.MarcoRecuperadoVinculado("x" * 64, self.marco)
+
+
 if __name__ == "__main__":
     unittest.main()
