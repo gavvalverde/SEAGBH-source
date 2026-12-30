@@ -99,6 +99,8 @@ class _Windows:
         self._fechar = api(kernel, "CloseHandle", BOOL, HANDLE)
         self._info = api(kernel, "GetFileInformationByHandle", BOOL, HANDLE, POINTER(Info))
         self._tipo = api(kernel, "GetFileType", DWORD, HANDLE)
+        self._ler = api(kernel, "ReadFile", BOOL, HANDLE, c_void_p, DWORD,
+                        POINTER(DWORD), c_void_p)
         self._atributos = api(kernel, "GetFileAttributesW", DWORD, LPCWSTR)
         self._nome = api(kernel, "GetFinalPathNameByHandleW", DWORD, HANDLE,
                          LPWSTR, DWORD, DWORD)
@@ -134,6 +136,37 @@ class _Windows:
         _validar_objeto(self._tipo(h), info.atributos, info.links,
                         (info.alto << 32) | info.baixo, diretorio=diretorio, vazio=vazio)
         return info.volume, (info.id_alto << 32) | info.id_baixo
+
+    def ler_limitado(self, h, limite):
+        """Le handle sincrono recem-aberto, sem reabrir por nome."""
+        from ctypes import byref, create_string_buffer
+        from ctypes.wintypes import DWORD
+        antes = self._Info()
+        if not self._info(h, byref(antes)):
+            raise ErroTravaAtualizacao("informacao")
+        tamanho = (antes.alto << 32) | antes.baixo
+        if tamanho > limite:
+            raise ErroTravaAtualizacao("limite_captura")
+        dados = bytearray()
+        buffer = create_string_buffer(65536)
+        while True:
+            quantidade = DWORD()
+            pedido = min(len(buffer), limite + 1 - len(dados))
+            if not self._ler(h, buffer, pedido, byref(quantidade), None):
+                raise ErroTravaAtualizacao("leitura")
+            if quantidade.value == 0:
+                break
+            dados.extend(buffer.raw[:quantidade.value])
+            if len(dados) > limite:
+                raise ErroTravaAtualizacao("limite_captura")
+        depois = self._Info()
+        if not self._info(h, byref(depois)):
+            raise ErroTravaAtualizacao("informacao")
+        if (len(dados) != tamanho
+                or (antes.alto, antes.baixo, antes.escrita.dwLowDateTime, antes.escrita.dwHighDateTime)
+                != (depois.alto, depois.baixo, depois.escrita.dwLowDateTime, depois.escrita.dwHighDateTime)):
+            raise ErroTravaAtualizacao("leitura_instavel")
+        return bytes(dados)
 
     def ausente(self, nome):
         from ctypes import get_last_error

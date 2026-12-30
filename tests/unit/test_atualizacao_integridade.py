@@ -1557,5 +1557,174 @@ os._exit(42)
                       self.r.ResultadoRecuperacaoDiario.LOCAL_ANTERIOR)
 
 
+class CapturaDiarioTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_captura as c
+        from core import atualizacao_armazenamento as a
+        self.c = c
+        self.t = c.trava
+        self.nome = "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\privada"
+        self.sid = "S-1-5-21-1-2-3-1001"
+        self.identidade = a.IdentidadeArmazenamento(self.nome, self.sid, 7, 11, 12, 13)
+        self.banco = b"SQLite format 3\x00" + b"\x02\x00\x01\x01" + bytes(492)
+        self.journal = c._MAGIC + bytes(12) + (512).to_bytes(4, "big") * 2 + bytes(512 - 28 + 520)
+
+    def test_filtro_superficial_recusa_cabecalhos_e_super_journal(self):
+        self.c._inspecionar(self.banco, self.journal)
+        for banco in (b"", self.banco[:-1], self.banco[:18] + b"\x02\x02" + self.banco[20:],
+                      self.banco[:16] + b"\x00\x03" + self.banco[18:]):
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^cabecalho_banco$"):
+                self.c._inspecionar(banco, self.journal)
+        for journal in (b"", bytes(len(self.journal)), self.journal[:28],
+                        self.journal[:20] + bytes(4) + self.journal[24:],
+                        self.journal[:24] + (4096).to_bytes(4, "big") + self.journal[28:],
+                        self.journal + self.c._MAGIC):
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^cabecalho_journal$"):
+                self.c._inspecionar(self.banco, journal)
+
+    def backend(self, falha=None):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        eventos, ativos = [], set()
+        arquivo = self.nome + "\\estado-atualizacao.sqlite3"
+        residuo = arquivo + "-journal"
+
+        @contextmanager
+        def abrir(nome, *, diretorio):
+            self.assertFalse(diretorio)
+            ativos.add(nome)
+            eventos.append(("abre", nome))
+            try:
+                yield nome
+            finally:
+                ativos.remove(nome)
+                eventos.append(("fecha", nome))
+
+        def identidade(h, *, diretorio, vazio):
+            self.assertFalse(diretorio or vazio)
+            return (8 if falha == "volume" else 7, 13 if h == arquivo else 14)
+
+        def ler(h, limite):
+            self.assertEqual(ativos, {arquivo, residuo})
+            self.assertEqual(limite, self.c._LIMITE)
+            eventos.append(("le", h))
+            if falha == "leitura" and h == residuo:
+                raise self.t.ErroTravaAtualizacao("leitura")
+            return self.banco if h == arquivo else self.journal
+
+        def acl(h, sid, *, diretorio):
+            self.assertEqual(sid, self.sid)
+            if falha == "acl" and h == residuo:
+                raise self.t.ErroTravaAtualizacao("acl")
+
+        def ausente(n):
+            return falha != "wal" and not (falha == "wal_depois" and any(e[0] == "le" for e in eventos))
+
+        win = SimpleNamespace(abrir=abrir, identidade=identidade, nome=lambda h: h,
+                              validar_acl=acl, ler_limitado=ler, ausente=ausente)
+        return (win, self.nome, self.sid, 7, 11, 12), eventos, ativos
+
+    def test_captura_le_ambos_handles_e_calcula_hashes(self):
+        cadeia, eventos, ativos = self.backend()
+        resultado = self.c._capturar(cadeia, self.identidade)
+        self.assertEqual(resultado.identidade, self.identidade)
+        self.assertEqual(resultado.id_journal, 14)
+        self.assertEqual(resultado.banco, self.banco)
+        self.assertEqual(resultado.journal, self.journal)
+        self.assertEqual(resultado.sha256_banco, sha256(self.banco).hexdigest())
+        self.assertEqual(resultado.sha256_journal, sha256(self.journal).hexdigest())
+        self.assertNotIn(repr(self.banco), repr(resultado))
+        self.assertFalse(ativos)
+        self.assertEqual([e[0] for e in eventos], ["abre", "abre", "le", "le", "fecha", "fecha"])
+
+    def test_vinculo_divergente_recusado_antes_de_ler(self):
+        from dataclasses import replace
+        cadeia, eventos, ativos = self.backend()
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^vinculo_armazenamento$"):
+            self.c._capturar(cadeia, replace(self.identidade, diario=99))
+        self.assertFalse(ativos)
+        self.assertFalse(any(e[0] == "le" for e in eventos))
+
+    def test_falhas_nao_retornam_captura_e_liberam_handles(self):
+        for falha, erro in (("volume", "identidade_captura"), ("acl", "acl"), ("leitura", "leitura"),
+                            ("wal", "auxiliar_existente"), ("wal_depois", "auxiliar_existente")):
+            cadeia, eventos, ativos = self.backend(falha)
+            with self.subTest(falha=falha), self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^" + erro + "$"):
+                self.c._capturar(cadeia, self.identidade)
+            self.assertFalse(ativos)
+
+    def test_api_publica_requer_inscricao_e_retencao_da_cadeia(self):
+        from contextlib import contextmanager
+        eventos = []
+        cadeia, _, _ = self.backend()
+
+        @contextmanager
+        def abrir(pasta):
+            eventos.append("abre")
+            try:
+                yield cadeia
+            finally:
+                eventos.append("fecha")
+
+        with patch.object(self.t, "_cadeia", abrir):
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^vinculo_armazenamento$"):
+                self.c.capturar(None, None)
+            self.assertEqual(eventos, [])
+            self.assertEqual(self.c.capturar("pasta", self.identidade).banco, self.banco)
+            self.assertEqual(eventos, ["abre", "fecha"])
+
+
+@unittest.skipUnless(os.name == "nt", "Captura por handles exclusiva do Windows")
+class CapturaDiarioWindowsTest(unittest.TestCase):
+    setUp = ArmazenamentoAutenticidadeWindowsTest.setUp
+    cadeia = ArmazenamentoAutenticidadeWindowsTest.cadeia
+
+    def preparar_residuo(self):
+        from contextlib import ExitStack
+        from core import atualizacao_captura as c
+        with ExitStack() as pilha, self.a._objetos(*self.cadeia(pilha)) as (identidade, _):
+            pass
+        banco = self.arquivo.read_bytes()
+        pagina = int.from_bytes(banco[16:18], "big")
+        pagina = 65536 if pagina == 1 else pagina
+        # Envelope sintetico: nao e prova de hot journal nem sera aberto pelo SQLite.
+        residuo = c._MAGIC + bytes(12) + (512).to_bytes(4, "big") + pagina.to_bytes(4, "big")
+        residuo += bytes(512 - 28 + pagina + 8)
+        journal = self.arquivo.with_name(self.arquivo.name + "-journal")
+        journal.write_bytes(residuo)
+        return c, identidade, journal, banco, residuo
+
+    def test_captura_real_por_handle_preserva_bytes_e_journal(self):
+        from contextlib import ExitStack
+        c, identidade, journal, banco, residuo = self.preparar_residuo()
+        with ExitStack() as pilha:
+            resultado = c._capturar(self.cadeia(pilha), identidade)
+        self.assertEqual(resultado.banco, banco)
+        self.assertEqual(resultado.journal, residuo)
+        self.assertEqual(resultado.sha256_journal, sha256(residuo).hexdigest())
+        self.assertEqual(self.arquivo.read_bytes(), banco)
+        self.assertEqual(journal.read_bytes(), residuo)
+
+    def test_handle_de_escrita_existente_e_limite_recusados(self):
+        from contextlib import ExitStack
+        c, identidade, journal, banco, residuo = self.preparar_residuo()
+        with self.arquivo.open("rb+"), ExitStack() as pilha:
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^ocupada$"):
+                c._capturar(self.cadeia(pilha), identidade)
+        with self.win.abrir(self.arquivo, diretorio=False) as h:
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^limite_captura$"):
+                self.win.ler_limitado(h, 1)
+        self.assertEqual(self.arquivo.read_bytes(), banco)
+        self.assertEqual(journal.read_bytes(), residuo)
+
+    def test_hardlink_journal_recusado(self):
+        from contextlib import ExitStack
+        c, identidade, journal, banco, residuo = self.preparar_residuo()
+        os.link(journal, self.pasta / "alias-journal")
+        with ExitStack() as pilha, self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^objeto$"):
+            c._capturar(self.cadeia(pilha), identidade)
+        self.assertEqual(journal.read_bytes(), residuo)
+
+
 if __name__ == "__main__":
     unittest.main()
