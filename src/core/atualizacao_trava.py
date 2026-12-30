@@ -114,7 +114,8 @@ class _Windows:
                               ptr, ptr, ptr, ptr, ptr)
 
     @contextmanager
-    def abrir(self, caminho, *, diretorio, estabilizar=False, criar=False, escrever=False):
+    def abrir(self, caminho, *, diretorio, estabilizar=False, criar=False, escrever=False,
+              somente_leitura=False):
         from ctypes import c_void_p, get_last_error
         # READ_CONTROL + FILE_READ_ATTRIBUTES; trava com GENERIC_READ para
         # garantir conflito de compartilhamento com outro participante.
@@ -123,6 +124,10 @@ class _Windows:
             acesso |= 1  # FILE_LIST_DIRECTORY, participa das regras de share.
         compartilhamento = 3 if diretorio or estabilizar else 0  # nunca FILE_SHARE_DELETE
         flags = 0x00200000 | (0x02000000 if diretorio else 0)
+        if somente_leitura:
+            if diretorio or estabilizar or criar or escrever:
+                raise ErroTravaAtualizacao("modo_snapshot")
+            compartilhamento = 1  # FILE_SHARE_READ; WinTrust pode ler, nunca escrever/remover
         if escrever:
             if not criar or diretorio or estabilizar:
                 raise ErroTravaAtualizacao("criacao_exclusiva")
@@ -185,6 +190,44 @@ class _Windows:
             raise ErroTravaAtualizacao("flush_custodia")
         if not self._posicionar(h, 0, None, 0):
             raise ErroTravaAtualizacao("posicao_custodia")
+
+    def hash_sha256(self, h, tamanho):
+        """Hash integral por handle retido, memoria limitada, sem reabrir por nome."""
+        from ctypes import byref, create_string_buffer
+        from ctypes.wintypes import DWORD
+        from hashlib import sha256
+        if type(tamanho) is not int or not 0 < tamanho <= 1024**3:
+            raise ErroTravaAtualizacao("tamanho_snapshot")
+        antes = self._Info()
+        if not self._info(h, byref(antes)):
+            raise ErroTravaAtualizacao("informacao")
+        if ((antes.alto << 32) | antes.baixo) != tamanho:
+            raise ErroTravaAtualizacao("tamanho_snapshot")
+        if not self._posicionar(h, 0, None, 0):
+            raise ErroTravaAtualizacao("posicao_snapshot")
+        digest, total = sha256(), 0
+        buffer = create_string_buffer(65536)
+        while True:
+            quantidade = DWORD()
+            pedido = min(len(buffer), tamanho + 1 - total)
+            if not self._ler(h, buffer, pedido, byref(quantidade), None):
+                raise ErroTravaAtualizacao("leitura")
+            if not quantidade.value:
+                break
+            total += quantidade.value
+            if total > tamanho:
+                raise ErroTravaAtualizacao("tamanho_snapshot")
+            digest.update(buffer.raw[:quantidade.value])
+        depois = self._Info()
+        if not self._info(h, byref(depois)):
+            raise ErroTravaAtualizacao("informacao")
+        if (total != tamanho
+                or (antes.alto, antes.baixo, antes.escrita.dwLowDateTime, antes.escrita.dwHighDateTime)
+                != (depois.alto, depois.baixo, depois.escrita.dwLowDateTime, depois.escrita.dwHighDateTime)):
+            raise ErroTravaAtualizacao("leitura_instavel")
+        if not self._posicionar(h, 0, None, 0):
+            raise ErroTravaAtualizacao("posicao_snapshot")
+        return digest.hexdigest()
 
     def ler_limitado(self, h, limite):
         """Le handle sincrono recem-aberto, sem reabrir por nome."""
