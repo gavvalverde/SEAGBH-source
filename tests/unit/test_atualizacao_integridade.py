@@ -492,5 +492,227 @@ class TransacaoAutenticidadeTest(unittest.TestCase):
             t.avaliar_recuperacao(f, p.pendente, o)
 
 
+class DiarioAutenticidadeTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_autenticidade as c
+        from core import atualizacao_transacao as t
+        from core import atualizacao_diario as d
+        self.c, self.t, self.d = c, t, d
+        self.pasta = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.arquivo = self.pasta / "estado-atualizacao.sqlite3"
+        self.escopo = c.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64")
+        self.caminho = "estavel/windows/amd64/equipalvo.exe"
+        self.anterior = t.IdentidadeBytes(10, "a" * 64)
+        self.candidato = c.AlvoCandidato(self.escopo, self.caminho, 8, 20, "b" * 64)
+        self.estado = t.EstadoTransacao(c.PisoAtualizacao(self.escopo, 7), self.caminho,
+                                       self.anterior)
+        self.diario = self.abrir()
+
+    def abrir(self):
+        return self.d.DiarioAtualizacao(self.pasta, self.escopo, self.caminho)
+
+    def preparar(self):
+        return self.diario.preparar(self.diario.inicializar(self.estado), self.candidato)
+
+    def sql(self, comando, parametros=()):
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(self.arquivo)) as db, db:
+            db.execute(comando, parametros)
+
+    def filho(self, codigo, *argumentos):
+        import subprocess
+        raiz = str(Path(__file__).resolve().parents[2] / "src")
+        return subprocess.run([sys.executable, "-B", "-c", codigo, raiz,
+                               str(self.pasta), *argumentos], capture_output=True,
+                              text=True, timeout=30)
+
+    def test_bootstrap_explicito_e_criacao_exclusiva(self):
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^ausente$"):
+            self.diario.ler()
+        self.assertFalse(self.arquivo.exists())
+        inicial = self.diario.inicializar(self.estado)
+        self.assertEqual(inicial.revisao, 0)
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^criacao_exclusiva$"):
+            self.abrir().inicializar(self.estado)
+        self.assertEqual(self.abrir().ler(), inicial)
+        self.arquivo.unlink()
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^ausente$"):
+            self.abrir().ler()
+        self.assertFalse(self.arquivo.exists())
+
+    def test_reabertura_e_encerramento_duravel(self):
+        p = self.preparar()
+        self.assertEqual(self.abrir().ler(), p)
+        self.assertEqual(p.estado.piso.sequencia, 8)
+        self.assertEqual(p.estado.instalado, self.anterior)
+        o = self.t.ObservacaoArquivos(p.estado.pendente.novo, self.anterior, None)
+        f = self.abrir().encerrar(p, p.estado.pendente, o, confirmar_candidato=True)
+        self.assertEqual(f.revisao, 2)
+        self.assertEqual(f.estado.instalado, p.estado.pendente.novo)
+        self.assertIsNone(f.estado.pendente)
+        self.assertEqual(self.abrir().ler(), f)
+
+    def test_rollback_persiste_piso_e_recusa_replay(self):
+        p = self.preparar()
+        o = self.t.ObservacaoArquivos(self.anterior, None, None)
+        f = self.diario.encerrar(p, p.estado.pendente, o, confirmar_candidato=False)
+        self.assertEqual(f.estado.piso.sequencia, 8)
+        self.assertEqual(f.estado.instalado, self.anterior)
+        with self.assertRaises(ValueError):
+            self.abrir().preparar(f, self.candidato)
+        self.assertEqual(self.abrir().ler(), f)
+
+    def test_cas_e_registro_integro(self):
+        inicial = self.diario.inicializar(self.estado)
+        p = self.diario.preparar(inicial, self.candidato)
+        novo = self.c.AlvoCandidato(self.escopo, self.caminho, 9, 30, "c" * 64)
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^revisao_desatualizada$"):
+            self.abrir().preparar(inicial, novo)
+        with self.assertRaises(ValueError):
+            self.abrir().preparar(p, novo)
+        falso = self.t.preparar(self.estado, "1" * 32, self.candidato).pendente
+        o = self.t.ObservacaoArquivos(self.anterior, None, None)
+        with self.assertRaises(self.t.ErroTransacaoAtualizacao):
+            self.abrir().encerrar(p, falso, o, confirmar_candidato=False)
+        self.assertEqual(self.abrir().ler(), p)
+
+    def test_id_historico_nao_reutilizavel(self):
+        from uuid import UUID
+        p = self.preparar()
+        o = self.t.ObservacaoArquivos(self.anterior, None, None)
+        f = self.diario.encerrar(p, p.estado.pendente, o, confirmar_candidato=False)
+        novo = self.c.AlvoCandidato(self.escopo, self.caminho, 9, 30, "c" * 64)
+        with patch.object(self.d, "uuid4", return_value=UUID(hex=p.estado.pendente.identificador)):
+            with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^identificador_reutilizado$"):
+                self.abrir().preparar(f, novo)
+        self.assertEqual(self.abrir().ler(), f)
+
+    def test_dois_processos_com_mesma_revisao(self):
+        self.diario.inicializar(self.estado)
+        codigo = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from core.atualizacao_autenticidade import EscopoAtualizacao, PisoAtualizacao, AlvoCandidato
+from core.atualizacao_transacao import EstadoTransacao, IdentidadeBytes
+from core.atualizacao_diario import DiarioAtualizacao, LeituraDiario, ErroDiarioAtualizacao
+e = EscopoAtualizacao('equipalvo', 'estavel', 'windows', 'amd64')
+p = 'estavel/windows/amd64/equipalvo.exe'
+a = IdentidadeBytes(10, 'a' * 64)
+j = DiarioAtualizacao(sys.argv[2], e, p)
+base = LeituraDiario(0, EstadoTransacao(PisoAtualizacao(e, 7), p, a))
+try:
+    j.preparar(base, AlvoCandidato(e, p, int(sys.argv[3]), 20, 'b' * 64))
+except ErroDiarioAtualizacao as erro:
+    if str(erro) != 'revisao_desatualizada':
+        raise
+    sys.exit(3)
+"""
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = [pool.submit(self.filho, codigo, str(n)) for n in (8, 9)]
+            resultados = [f.result() for f in (a, b)]
+        self.assertEqual(sorted(r.returncode for r in resultados), [0, 3],
+                         [r.stderr for r in resultados])
+        vencedor = self.abrir().ler()
+        self.assertEqual(vencedor.revisao, 1)
+        self.assertIn(vencedor.estado.piso.sequencia, (8, 9))
+        self.assertIsNotNone(vencedor.estado.pendente)
+
+    def test_commit_bloqueado_por_leitor_nao_avanca_estado(self):
+        import sqlite3
+        from contextlib import closing
+        inicial = self.diario.inicializar(self.estado)
+        with closing(sqlite3.connect(self.arquivo, isolation_level=None)) as leitor:
+            leitor.execute("BEGIN")
+            leitor.execute("SELECT * FROM eventos").fetchall()
+            with patch.object(self.d, "_TIMEOUT", 0.05):
+                with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^sqlite:SQLITE_BUSY"):
+                    self.abrir().preparar(inicial, self.candidato)
+            leitor.rollback()
+        self.assertEqual(self.abrir().ler(), inicial)
+        self.assertEqual(self.abrir().preparar(inicial, self.candidato).revisao, 1)
+
+    def test_morte_processo_antes_de_commit(self):
+        inicial = self.diario.inicializar(self.estado)
+        codigo = """
+import os, sqlite3, sys
+from pathlib import Path
+p = Path(sys.argv[2]) / 'estado-atualizacao.sqlite3'
+db = sqlite3.connect(p, isolation_level=None)
+db.execute('BEGIN IMMEDIATE')
+db.execute('INSERT INTO eventos VALUES (?,?,?,?)', (1, 'preparar', '1'*32, '[8,20,"'+'b'*64+'"]'))
+os._exit(41)
+"""
+        r = self.filho(codigo)
+        self.assertEqual(r.returncode, 41, r.stderr)
+        self.assertEqual(self.abrir().ler(), inicial)
+        self.assertEqual(self.abrir().preparar(inicial, self.candidato).revisao, 1)
+
+    def test_morte_processo_depois_de_commit(self):
+        self.diario.inicializar(self.estado)
+        codigo = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from core.atualizacao_autenticidade import EscopoAtualizacao, AlvoCandidato
+from core.atualizacao_diario import DiarioAtualizacao
+e = EscopoAtualizacao('equipalvo', 'estavel', 'windows', 'amd64')
+p = 'estavel/windows/amd64/equipalvo.exe'
+j = DiarioAtualizacao(sys.argv[2], e, p)
+j.preparar(j.ler(), AlvoCandidato(e, p, 8, 20, 'b'*64))
+os._exit(42)
+"""
+        r = self.filho(codigo)
+        self.assertEqual(r.returncode, 42, r.stderr)
+        p = self.abrir().ler()
+        self.assertEqual(p.revisao, 1)
+        self.assertEqual(p.estado.piso.sequencia, 8)
+        self.assertEqual(p.estado.pendente.candidato, self.candidato)
+
+    def test_historico_com_lacuna_recusado(self):
+        p = self.preparar()
+        o = self.t.ObservacaoArquivos(self.anterior, None, None)
+        self.diario.encerrar(p, p.estado.pendente, o, confirmar_candidato=False)
+        self.sql("DELETE FROM eventos WHERE revisao=1")
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^historico_invalido$"):
+            self.abrir().ler()
+
+    def test_historico_com_downgrade_recusado(self):
+        self.preparar()
+        self.sql("UPDATE eventos SET dados=? WHERE revisao=1", ('[7,20,"' + "b"*64 + '"]',))
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^historico_invalido$"):
+            self.abrir().ler()
+
+    def test_versao_esquema_e_escopo_incorretos(self):
+        inicial = self.diario.inicializar(self.estado)
+        outro = self.c.EscopoAtualizacao("equipalvo", "beta", "windows", "amd64")
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^historico_invalido$"):
+            self.d.DiarioAtualizacao(self.pasta, outro, self.caminho).ler()
+        self.sql("PRAGMA user_version=2")
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^versao_ou_aplicacao$"):
+            self.abrir().ler()
+        self.sql("PRAGMA user_version=1")
+        self.assertEqual(self.abrir().ler(), inicial)
+        self.sql("CREATE TABLE estranha (x INTEGER)")
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^esquema$"):
+            self.abrir().ler()
+
+    def test_arquivo_corrompido_nao_reinicializado(self):
+        original = b"arquivo corrompido e inerte"
+        self.arquivo.write_bytes(original)
+        with self.assertRaises(self.d.ErroDiarioAtualizacao):
+            self.abrir().ler()
+        with self.assertRaises(self.d.ErroDiarioAtualizacao):
+            self.abrir().inicializar(self.estado)
+        self.assertEqual(self.arquivo.read_bytes(), original)
+
+    def test_journal_orfao_impede_bootstrap(self):
+        journal = self.arquivo.with_name(self.arquivo.name + "-journal")
+        journal.write_bytes(b"fixture")
+        with self.assertRaisesRegex(self.d.ErroDiarioAtualizacao, "^journal_existente$"):
+            self.diario.inicializar(self.estado)
+        self.assertFalse(self.arquivo.exists())
+        self.assertEqual(journal.read_bytes(), b"fixture")
+
+
 if __name__ == "__main__":
     unittest.main()
