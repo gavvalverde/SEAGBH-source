@@ -95,7 +95,7 @@ def validar_volume(raiz):
         raise PermissionError("volume_sem_ntfs_local")
 
 
-def criar_privado(pasta, sid):
+def criar_privado(pasta, sid, *, exclusivo=False):
     descritor = c_void_p()
     # A DACL protegida impede a incorporação de permissões do diretório pai.
     regra = f"O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"
@@ -103,7 +103,7 @@ def criar_privado(pasta, sid):
         raise PermissionError("acl_indisponivel")
     try:
         atributos = _Atributos(sizeof(_Atributos), descritor, False)
-        if not _criar(str(pasta), byref(atributos)) and get_last_error() != 183:
+        if not _criar(str(pasta), byref(atributos)) and (exclusivo or get_last_error() != 183):
             raise PermissionError("diretorio_privado_indisponivel")
     finally:
         _liberar(descritor)

@@ -109,7 +109,7 @@ class _Windows:
                               ptr, ptr, ptr, ptr, ptr)
 
     @contextmanager
-    def abrir(self, caminho, *, diretorio, estabilizar=False):
+    def abrir(self, caminho, *, diretorio, estabilizar=False, criar=False):
         from ctypes import c_void_p, get_last_error
         # READ_CONTROL + FILE_READ_ATTRIBUTES; trava com GENERIC_READ para
         # garantir conflito de compartilhamento com outro participante.
@@ -118,15 +118,27 @@ class _Windows:
             acesso |= 1  # FILE_LIST_DIRECTORY, participa das regras de share.
         compartilhamento = 3 if diretorio or estabilizar else 0  # nunca FILE_SHARE_DELETE
         flags = 0x00200000 | (0x02000000 if diretorio else 0)
-        h = self._abrir(str(caminho), acesso, compartilhamento, None, 3, flags, None)
+        if criar and diretorio:
+            raise ErroTravaAtualizacao("criacao_exclusiva")
+        # CREATE_NEW, nunca OPEN_ALWAYS/CREATE_ALWAYS; ACL herdada do pai privado.
+        h = self._abrir(str(caminho), acesso, compartilhamento, None,
+                        1 if criar else 3, flags, None)
         if h is None or h == c_void_p(-1).value:
             codigo = get_last_error()
+            if criar:
+                raise ErroTravaAtualizacao("criacao_exclusiva")
             raise ErroTravaAtualizacao("ocupada" if codigo in (32, 33) else "abertura")
         try:
             yield h
         finally:
             if not self._fechar(h):
                 raise ErroTravaAtualizacao("fechamento")
+
+    def criar_diretorio_exclusivo(self, nome, sid):
+        try:
+            self._acl.criar_privado(nome, sid, exclusivo=True)
+        except OSError:
+            raise ErroTravaAtualizacao("criacao_diretorio") from None
 
     def identidade(self, h, *, diretorio, vazio=True):
         from ctypes import byref
@@ -247,7 +259,7 @@ def adquirir(pasta):
             yield
 
 
-def _filhos(win, pilha, nome, volume, partes, sid, *, identidades=None):
+def _filhos(win, pilha, nome, volume, partes, sid, *, identidades=None, todos_ancestrais=False):
     """Prefixo já aberto e validado; cada segmento é inspecionado e mantido."""
     for i, parte in enumerate(partes):
         nome = nome.rstrip("\\") + "\\" + parte
@@ -257,7 +269,7 @@ def _filhos(win, pilha, nome, volume, partes, sid, *, identidades=None):
             raise ErroTravaAtualizacao("volume")
         if win.nome(h) != nome:
             raise ErroTravaAtualizacao("nome_final")
-        win.validar_acl(h, sid, diretorio=True, ancestral=i < len(partes) - 1)
+        win.validar_acl(h, sid, diretorio=True, ancestral=todos_ancestrais or i < len(partes) - 1)
         if identidades is not None:
             identidades.append(identidade[1])
     return nome
