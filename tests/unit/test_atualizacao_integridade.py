@@ -1424,5 +1424,138 @@ class ArmazenamentoAutenticidadeWindowsTest(unittest.TestCase):
         self.assertFalse(self.arquivo.exists())
 
 
+class RecuperacaoDiarioAutenticidadeTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_recuperacao_diario as r
+        from core import atualizacao_ancora as a
+        from core import atualizacao_armazenamento as ar
+        from core import atualizacao_autenticidade as c
+        self.r, self.a, self.c = r, a, c
+        self.inscricao = "1" * 32
+        self.escopo = c.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64")
+        self.caminho = "estavel/windows/amd64/equipalvo.exe"
+        self.identidade = ar.IdentidadeArmazenamento(
+            "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\privada",
+            "S-1-5-21-1-2-3-1001", 7, 11, 12, 13)
+        self.marco = a.MarcoDiario(2, c.PisoAtualizacao(self.escopo, 8), self.caminho, "a" * 64)
+        self.ancora = a.AncoraObservada(self.inscricao, self.marco)
+
+    def avaliar(self, **alteracoes):
+        argumentos = dict(inscricao=self.inscricao, identidade_esperada=self.identidade,
+                          identidade_antes=self.identidade, identidade_depois=self.identidade,
+                          ancora_antes=self.ancora, ancora_depois=self.ancora,
+                          recuperado=self.marco)
+        argumentos.update(alteracoes)
+        return self.r.avaliar_recuperacao(**argumentos)
+
+    def test_concordancia_exata_e_sem_marco(self):
+        self.assertIs(self.avaliar(), self.r.ResultadoRecuperacaoDiario.COINCIDENTE)
+        self.assertIs(self.avaliar(recuperado=None), self.r.ResultadoRecuperacaoDiario.SEM_MARCO)
+
+    def test_identidade_ausente_ou_alterada_em_qualquer_extremo(self):
+        from dataclasses import replace
+        for campo in ("identidade_antes", "identidade_depois"):
+            for valor in (None, replace(self.identidade, diario=14)):
+                with self.subTest(campo=campo, valor=valor):
+                    self.assertIs(self.avaliar(**{campo: valor}),
+                                  self.r.ResultadoRecuperacaoDiario.VINCULO_DIVERGENTE)
+
+    def test_ancora_indisponivel_ou_inscricao_errada(self):
+        from dataclasses import replace
+        for campo in ("ancora_antes", "ancora_depois"):
+            self.assertIs(self.avaliar(**{campo: None}),
+                          self.r.ResultadoRecuperacaoDiario.ANCORA_INDISPONIVEL)
+            self.assertIs(self.avaliar(**{campo: replace(self.ancora, inscricao="2" * 32)}),
+                          self.r.ResultadoRecuperacaoDiario.VINCULO_DIVERGENTE)
+
+    def test_ancora_muda_durante_ensaio_mesmo_se_resultado_coincide(self):
+        from dataclasses import replace
+        novo = replace(self.marco, revisao=3, sha256_historico="b" * 64)
+        self.assertIs(self.avaliar(ancora_depois=replace(self.ancora, marco=novo), recuperado=novo),
+                      self.r.ResultadoRecuperacaoDiario.ANCORA_ALTERADA)
+
+    def test_revisao_piso_digest_e_escopo_divergentes(self):
+        from dataclasses import replace
+        r = self.r.ResultadoRecuperacaoDiario
+        casos = ((replace(self.marco, revisao=1), r.LOCAL_ANTERIOR),
+                 (replace(self.marco, revisao=3), r.LOCAL_ADIANTADO),
+                 (replace(self.marco, piso=self.c.PisoAtualizacao(self.escopo, 7)), r.HISTORICO_DIVERGENTE),
+                 (replace(self.marco, sha256_historico="b" * 64), r.HISTORICO_DIVERGENTE),
+                 (replace(self.marco, caminho="outro.exe"), r.VINCULO_DIVERGENTE))
+        for marco, esperado in casos:
+            with self.subTest(marco=marco):
+                self.assertIs(self.avaliar(recuperado=marco), esperado)
+
+    def test_tipos_invalidos_nao_sao_evidencia(self):
+        for campos in ({"inscricao": "0" * 32}, {"identidade_esperada": None},
+                       {"identidade_antes": {}}, {"identidade_depois": False},
+                       {"ancora_antes": self.marco}, {"ancora_depois": {}},
+                       {"recuperado": True}):
+            with self.subTest(campos=campos), self.assertRaisesRegex(ValueError, "^evidencia_recuperacao$"):
+                self.avaliar(**campos)
+
+    def test_hot_journal_real_recuperado_em_copia_preserva_piso_e_original(self):
+        import shutil
+        import subprocess
+        from dataclasses import replace
+        from core import atualizacao_diario as d
+        from core import atualizacao_transacao as t
+        pasta = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        origem, copia = pasta / "origem", pasta / "copia"
+        origem.mkdir()
+        copia.mkdir()
+        diario = d.DiarioAtualizacao(origem, self.escopo, self.caminho)
+        anterior = t.IdentidadeBytes(10, "a" * 64)
+        estado = t.EstadoTransacao(self.c.PisoAtualizacao(self.escopo, 7), self.caminho, anterior)
+        leitura = diario.inicializar(estado)
+        observacao = t.ObservacaoArquivos(anterior, None, None)
+        for seq in range(8, 72):
+            alvo = self.c.AlvoCandidato(self.escopo, self.caminho, seq, 20, "b" * 64)
+            p = diario.preparar(leitura, alvo)
+            leitura = diario.encerrar(p, p.estado.pendente, observacao, confirmar_candidato=False)
+        # Preservar inclusive uma transacao de instalacao pendente no marco duravel.
+        alvo = self.c.AlvoCandidato(self.escopo, self.caminho, 72, 20, "b" * 64)
+        leitura = diario.preparar(leitura, alvo)
+        marco = diario.marco()
+        arquivo = origem / "estado-atualizacao.sqlite3"
+        journal = origem / (arquivo.name + "-journal")
+        antes = arquivo.read_bytes()
+        codigo = """
+import os, sqlite3, sys
+con = sqlite3.connect(sys.argv[1], isolation_level=None)
+con.execute('PRAGMA synchronous=EXTRA')
+con.execute('PRAGMA cache_size=1')
+con.execute('PRAGMA cache_spill=ON')
+con.execute('BEGIN IMMEDIATE')
+con.execute("UPDATE eventos SET dados='fixture interrompida'")
+os._exit(42)
+"""
+        filho = subprocess.run([sys.executable, "-B", "-c", codigo, str(arquivo)],
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(filho.returncode, 42, filho.stderr)
+        dados, residuo = arquivo.read_bytes(), journal.read_bytes()
+        self.assertNotEqual(dados, antes)  # houve escrita no banco antes do commit
+        self.assertGreater(len(residuo), 512)
+        self.assertEqual(residuo[:8], bytes.fromhex("d9d505f920a163d7"))
+        shutil.copyfile(arquivo, copia / arquivo.name)
+        shutil.copyfile(journal, copia / journal.name)
+        ensaio = d.DiarioAtualizacao(copia, self.escopo, self.caminho)
+        recuperado = ensaio.marco()  # SQLite recupera apenas a fixture copiada
+        self.assertEqual(ensaio.ler(), leitura)
+        self.assertEqual(recuperado, marco)
+        self.assertEqual(recuperado.piso.sequencia, 72)
+        self.assertIsNotNone(leitura.estado.pendente)
+        self.assertFalse((copia / journal.name).exists())
+        self.assertEqual(arquivo.read_bytes(), dados)
+        self.assertEqual(journal.read_bytes(), residuo)
+        ancora = self.a.AncoraObservada(self.inscricao, marco)
+        self.assertIs(self.avaliar(ancora_antes=ancora, ancora_depois=ancora, recuperado=recuperado),
+                      self.r.ResultadoRecuperacaoDiario.COINCIDENTE)
+        superior = replace(ancora, marco=replace(marco, revisao=marco.revisao + 1,
+                                                 piso=self.c.PisoAtualizacao(self.escopo, 73)))
+        self.assertIs(self.avaliar(ancora_antes=superior, ancora_depois=superior, recuperado=recuperado),
+                      self.r.ResultadoRecuperacaoDiario.LOCAL_ANTERIOR)
+
+
 if __name__ == "__main__":
     unittest.main()
