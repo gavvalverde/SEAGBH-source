@@ -1726,5 +1726,146 @@ class CapturaDiarioWindowsTest(unittest.TestCase):
         self.assertEqual(journal.read_bytes(), residuo)
 
 
+class JournalEstruturalTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_journal as j
+        self.j = j
+        self.mag = bytes.fromhex("d9d505f920a163d7")
+
+    @staticmethod
+    def banco(pagina=512, paginas=4):
+        tamanho = 1 if pagina == 65536 else pagina
+        return (b"SQLite format 3\x00" + tamanho.to_bytes(2, "big") + b"\x01\x01"
+                + bytes(pagina * paginas - 20))
+
+    def segmento(self, numeros, *, pagina=512, setor=512, originais=4, nonce=0xFFFFFFFE):
+        import struct
+        dados = bytes([3]) * pagina
+        # Vetor independente: para pagina 512, amostras 312 e 112 => soma 6.
+        soma = (nonce + 3 * ((pagina - 1) // 200)) % 2**32
+        h = self.mag + struct.pack(">5I", len(numeros), nonce, originais, setor, pagina)
+        return h + bytes(setor - 28) + b"".join(
+            struct.pack(">I", i) + dados + struct.pack(">I", soma) for i in numeros)
+
+    @staticmethod
+    def alinhar(dados, setor=512):
+        return dados + bytes((-len(dados)) % setor)
+
+    def recusar(self, banco, journal, codigo):
+        with self.assertRaisesRegex(self.j.ErroJournal, "^" + codigo + "$"):
+            self.j.analisar(banco, journal)
+
+    def test_segmentos_finitos_checksums_e_hashes(self):
+        banco = self.banco()
+        journal = self.alinhar(self.segmento([1, 2])) + self.segmento([4], nonce=7)
+        r = self.j.analisar(banco, journal)
+        self.assertEqual((r.pagina, r.setor, r.paginas_originais, r.segmentos, r.registros),
+                         (512, 512, 4, 2, 3))
+        self.assertEqual(r.sha256_banco, sha256(banco).hexdigest())
+        self.assertEqual(r.sha256_journal, sha256(journal).hexdigest())
+        self.assertEqual(self.segmento([1])[-4:], b"\x00\x00\x00\x04")
+        self.assertEqual(self.j.analisar(self.banco(65536), self.segmento([1], pagina=65536)).pagina,
+                         65536)
+
+    def test_tipos_limites_e_cabecalho_do_banco(self):
+        banco, journal = self.banco(), self.segmento([1])
+        for b, j in ((bytearray(banco), journal), (banco, memoryview(journal)),
+                     (b"", journal), (banco, b""), (banco, bytes(self.j._LIMITE + 1))):
+            self.recusar(b, j, "entrada")
+        for b in (banco[:-1], bytes(len(banco)), banco[:18] + b"\x02\x02" + banco[20:],
+                  banco[:16] + b"\x00\x03" + banco[18:]):
+            self.recusar(b, journal, "banco")
+
+    def test_contagens_dimensoes_e_cabecalhos_inconsistentes(self):
+        banco, journal = self.banco(), self.segmento([1])
+        for offset, valor in ((8, 0), (8, 0xFFFFFFFF), (8, 5), (16, 0), (16, 0xFFFFFFFF),
+                              (20, 0), (20, 513), (24, 4096)):
+            self.recusar(banco, journal[:offset] + valor.to_bytes(4, "big") + journal[offset + 4:],
+                         "cabecalho")
+        self.recusar(banco, self.alinhar(journal) + self.segmento([2], originais=5), "cabecalho")
+        self.recusar(banco, self.alinhar(journal) + self.segmento([2], setor=1024), "cabecalho")
+        self.recusar(banco, bytes(len(journal)), "cabecalho")
+
+    def test_paginas_fora_do_limite_ou_repetidas(self):
+        banco = self.banco()
+        for numeros in ([0], [5], [1, 1], [0xFFFFFFFF]):
+            self.recusar(banco, self.segmento(numeros), "pagina")
+        self.recusar(banco, self.alinhar(self.segmento([1])) + self.segmento([1]), "pagina")
+
+    def test_checksum_parcial_nao_e_autenticidade(self):
+        banco, journal = self.banco(), self.segmento([1])
+        alterado = bytearray(journal)
+        alterado[512 + 4 + 312] ^= 1  # byte amostrado
+        self.recusar(banco, bytes(alterado), "checksum")
+        alterado = bytearray(journal)
+        alterado[-1] ^= 1
+        self.recusar(banco, bytes(alterado), "checksum")
+        alterado = bytearray(journal)
+        alterado[512 + 4 + 1] ^= 1  # fora da amostra: checksum nao detecta
+        r = self.j.analisar(banco, bytes(alterado))
+        self.assertNotEqual(r.sha256_journal, self.j.analisar(banco, journal).sha256_journal)
+
+    def test_truncamentos_padding_caudas_e_trailer(self):
+        banco, journal = self.banco(), self.segmento([1])
+        self.recusar(banco, journal[:27], "cabecalho")
+        self.recusar(banco, journal[:-1], "truncado")
+        self.recusar(banco, journal[:28] + b"\x01" + journal[29:], "padding")
+        self.recusar(banco, journal + b"\x01" + bytes(503) + self.segmento([2]), "padding")
+        self.recusar(banco, journal + b"\x00", "cauda")
+        self.recusar(banco, self.alinhar(journal) + bytes(512), "cauda")
+        self.recusar(banco, journal + b"fixture-mj" + self.mag, "trailer")
+
+    def test_journal_real_de_crash_e_prefixo_sincronizado(self):
+        import sqlite3
+        import struct
+        import subprocess
+        from contextlib import closing
+        pasta = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        arquivo = pasta / "fixture.sqlite3"
+        with closing(sqlite3.connect(arquivo)) as db:
+            db.execute("PRAGMA page_size=4096")
+            db.execute("CREATE TABLE fixture (dados BLOB)")
+            db.executemany("INSERT INTO fixture VALUES (?)", [(b"a" * 3000,)] * 64)
+            db.commit()
+        antes = arquivo.read_bytes()
+        codigo = """
+import os, sqlite3, sys
+con = sqlite3.connect(sys.argv[1], isolation_level=None)
+con.execute('PRAGMA synchronous=EXTRA')
+con.execute('PRAGMA cache_size=1')
+con.execute('PRAGMA cache_spill=ON')
+con.execute('BEGIN IMMEDIATE')
+con.execute('UPDATE fixture SET dados=zeroblob(3000)')
+os._exit(42)
+"""
+        filho = subprocess.run([sys.executable, "-B", "-c", codigo, str(arquivo)],
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(filho.returncode, 42, filho.stderr)
+        residuo = arquivo.with_name(arquivo.name + "-journal")
+        banco, journal = arquivo.read_bytes(), residuo.read_bytes()
+        self.assertNotEqual(banco, antes)
+        # Selecionar para o teste um prefixo de segmentos declarados completos.
+        # Nunca modificar o arquivo ou usar o prefixo para recuperar SQLite.
+        pos = fim = segmentos = registros = 0
+        while journal[pos:pos + 8] == self.mag:
+            n, _, orig, setor, pagina = struct.unpack_from(">5I", journal, pos + 8)
+            self.assertTrue(0 < n <= orig)
+            fim = pos + setor + n * (pagina + 8)
+            self.assertLessEqual(fim, len(journal))
+            segmentos += 1
+            registros += n
+            pos = (fim + setor - 1) // setor * setor
+        self.assertGreater(segmentos, 0)
+        r = self.j.analisar(banco, journal[:fim])
+        self.assertEqual((r.segmentos, r.registros), (segmentos, registros))
+        if fim != len(journal):
+            with self.assertRaises(self.j.ErroJournal):
+                self.j.analisar(banco, journal)
+        else:
+            self.assertEqual(self.j.analisar(banco, journal), r)
+        self.assertEqual(arquivo.read_bytes(), banco)
+        self.assertEqual(residuo.read_bytes(), journal)
+
+
 if __name__ == "__main__":
     unittest.main()
