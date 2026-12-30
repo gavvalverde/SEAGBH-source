@@ -365,5 +365,132 @@ class AutenticidadeContratoTest(unittest.TestCase):
                 self.c.EscopoAtualizacao("equipalvo", canal, "windows", "amd64")
 
 
+class TransacaoAutenticidadeTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_autenticidade as c
+        from core import atualizacao_transacao as t
+        self.c, self.t = c, t
+        self.escopo = c.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64")
+        self.caminho = "estavel/windows/amd64/equipalvo.exe"
+        self.a = t.IdentidadeBytes(10, "a" * 64)
+        self.n = t.IdentidadeBytes(20, "b" * 64)
+        self.x = t.IdentidadeBytes(30, "c" * 64)
+        self.e = t.EstadoTransacao(c.PisoAtualizacao(self.escopo, 7), self.caminho, self.a)
+        self.id = "1" * 32
+        self.alvo = self.candidato()
+
+    def candidato(self, **alteracoes):
+        dados = dict(escopo=self.escopo, caminho=self.caminho, sequencia=8,
+                     comprimento=self.n.comprimento, sha256=self.n.sha256)
+        dados.update(alteracoes)
+        return self.c.AlvoCandidato(**dados)
+
+    def preparar(self):
+        return self.t.preparar(self.e, self.id, self.alvo)
+
+    def test_preparar_eleva_piso_sem_mudar_instalado(self):
+        p = self.preparar()
+        self.assertEqual(p.piso.sequencia, 8)
+        self.assertEqual(self.e.piso.sequencia, 7)
+        self.assertEqual(p.instalado, self.a)
+        self.assertEqual(p.pendente.candidato, self.alvo)
+        self.assertEqual(p.pendente.piso_anterior, self.e.piso)
+
+    def test_replay_downgrade_e_escopo_invalido(self):
+        outro = self.c.EscopoAtualizacao("equipalvo", "beta", "windows", "amd64")
+        for alvo in (self.candidato(sequencia=7), self.candidato(sequencia=6),
+                     self.candidato(sequencia=True), self.candidato(escopo=outro),
+                     self.candidato(caminho="outro.exe"), self.candidato(comprimento=0),
+                     self.candidato(sha256=self.a.sha256)):
+            with self.subTest(alvo=alvo), self.assertRaises(ValueError):
+                self.t.preparar(self.e, self.id, alvo)
+
+    def test_transacao_pendente_bloqueia_nova_sequencia(self):
+        p = self.preparar()
+        with self.assertRaises(self.t.ErroTransacaoAtualizacao):
+            self.t.preparar(p, "2" * 32, self.candidato(sequencia=9))
+
+    def test_registro_diferente_nao_pode_retomar(self):
+        p = self.preparar()
+        outro = self.t.preparar(self.e, "2" * 32, self.alvo).pendente
+        o = self.t.ObservacaoArquivos(self.a, None, self.n)
+        with self.assertRaises(self.t.ErroTransacaoAtualizacao):
+            self.t.avaliar_recuperacao(p, outro, o)
+        alterado = self.t.preparar(self.e, self.id, self.candidato(comprimento=21)).pendente
+        with self.assertRaises(self.t.ErroTransacaoAtualizacao):
+            self.t.avaliar_recuperacao(p, alterado, o)
+
+    def test_matriz_recuperacao(self):
+        p = self.preparar()
+        t, r = self.t, self.t.Recuperacao
+        for instalado, backup, snapshot, esperado in (
+            (self.a, None, self.n, r.REPETIR_MESMA),
+            (self.a, self.a, None, r.ANTERIOR_PRESENTE),
+            (self.n, self.a, None, r.CANDIDATO_PRESENTE),
+            (None, self.a, self.n, r.RESTAURAR_ANTERIOR),
+            (self.n, None, None, r.INTERVENCAO),
+            (self.x, self.a, self.n, r.INTERVENCAO),
+            (self.a, self.x, self.n, r.INTERVENCAO),
+            (self.a, self.a, self.x, r.INTERVENCAO),
+            (None, None, self.n, r.INTERVENCAO),
+        ):
+            with self.subTest(instalado=instalado, backup=backup, snapshot=snapshot):
+                o = t.ObservacaoArquivos(instalado, backup, snapshot)
+                self.assertIs(t.avaliar_recuperacao(p, p.pendente, o), esperado)
+
+    def test_confirmacao_exige_candidato_e_backup(self):
+        p = self.preparar()
+        t = self.t
+        for o in (t.ObservacaoArquivos(self.a, None, self.n),
+                  t.ObservacaoArquivos(self.n, None, None),
+                  t.ObservacaoArquivos(None, self.a, self.n)):
+            with self.subTest(o=o), self.assertRaises(t.ErroTransacaoAtualizacao):
+                t.encerrar(p, p.pendente, o, confirmar_candidato=True)
+        f = t.encerrar(p, p.pendente, t.ObservacaoArquivos(self.n, self.a, None),
+                       confirmar_candidato=True)
+        self.assertIsNone(f.pendente)
+        self.assertEqual(f.instalado, self.n)
+        self.assertEqual(f.piso, p.piso)
+
+    def test_rollback_local_nao_reduz_piso(self):
+        p = self.preparar()
+        t = self.t
+        with self.assertRaises(t.ErroTransacaoAtualizacao):
+            t.encerrar(p, p.pendente, t.ObservacaoArquivos(None, self.a, self.n),
+                       confirmar_candidato=False)
+        f = t.encerrar(p, p.pendente, t.ObservacaoArquivos(self.a, self.a, self.n),
+                       confirmar_candidato=False)
+        self.assertEqual(f.instalado, self.a)
+        self.assertEqual(f.piso.sequencia, 8)
+        self.assertIsNone(f.pendente)
+        with self.assertRaises(ValueError):
+            t.preparar(f, "2" * 32, self.alvo)
+        novo = t.preparar(f, "2" * 32, self.candidato(sequencia=9))
+        self.assertEqual(novo.piso.sequencia, 9)
+
+    def test_estado_corrompido_e_observacao_invalida(self):
+        p = self.preparar()
+        t = self.t
+        with self.assertRaises(t.ErroTransacaoAtualizacao):
+            t.EstadoTransacao(self.e.piso, self.caminho, self.a, p.pendente)
+        with self.assertRaises(t.ErroTransacaoAtualizacao):
+            t.EstadoTransacao(p.piso, self.caminho, self.x, p.pendente)
+        with self.assertRaises(t.ErroTransacaoAtualizacao):
+            t.ObservacaoArquivos(False, None, None)
+        for n in (True, 0, 1024**3+1):
+            with self.subTest(n=n), self.assertRaises(t.ErroTransacaoAtualizacao):
+                t.IdentidadeBytes(n, self.n.sha256)
+        with self.assertRaises(t.ErroTransacaoAtualizacao):
+            t.preparar(self.e, "0" * 32, self.alvo)
+
+    def test_encerrada_nao_pode_ser_retomada(self):
+        p = self.preparar()
+        t = self.t
+        o = t.ObservacaoArquivos(self.a, None, None)
+        f = t.encerrar(p, p.pendente, o, confirmar_candidato=False)
+        with self.assertRaises(t.ErroTransacaoAtualizacao):
+            t.avaliar_recuperacao(f, p.pendente, o)
+
+
 if __name__ == "__main__":
     unittest.main()
