@@ -5,9 +5,6 @@ on:
     branches: [main]
     paths:
       - "tools/homologacao_k70_u2/**"
-      - "tests/unit/test_homologacao_k70_u2.py"
-      - "tests/__init__.py"
-      - "tests/unit/__init__.py"
       - "src/core/__init__.py"
       - "src/core/atualizacao_autenticidade.py"
       - ".github/workflows/homologacao-k70-u2-ci.yml"
@@ -15,9 +12,6 @@ on:
     branches: [main, k70-u2b-laboratorio-tuf]
     paths:
       - "tools/homologacao_k70_u2/**"
-      - "tests/unit/test_homologacao_k70_u2.py"
-      - "tests/__init__.py"
-      - "tests/unit/__init__.py"
       - "src/core/__init__.py"
       - "src/core/atualizacao_autenticidade.py"
       - ".github/workflows/homologacao-k70-u2-ci.yml"
@@ -45,14 +39,40 @@ jobs:
             /tools/homologacao_k70_u2/
             /src/core/__init__.py
             /src/core/atualizacao_autenticidade.py
-            /tests/__init__.py
-            /tests/unit/__init__.py
-            /tests/unit/test_homologacao_k70_u2.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           architecture: x64
           check-latest: false
+      - name: Consultar avisos publicos OSV por versao exata
+        shell: python
+        run: |
+          import json
+          import urllib.request
+          from pathlib import Path
+          lock = Path("tools/homologacao_k70_u2/requirements-lab.txt")
+          pacotes = [linha.split()[0].split("==") for linha in lock.read_text(encoding="utf-8").splitlines()
+                     if linha.strip() and not linha.startswith("#")]
+          consultas = [{"package": {"ecosystem": "PyPI", "name": nome.split("[")[0]},
+                        "version": versao} for nome, versao in pacotes]
+          if len(consultas) != 6:
+              raise SystemExit("Inventario inesperado")
+          req = urllib.request.Request("https://api.osv.dev/v1/querybatch",
+                                      data=json.dumps({"queries": consultas}).encode(),
+                                      headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as resposta:
+              resultados = json.load(resposta)["results"]
+          if len(resultados) != len(consultas):
+              raise SystemExit("Resposta OSV incompleta")
+          bloqueios = []
+          for consulta, resultado in zip(consultas, resultados):
+              if "next_page_token" in resultado:
+                  raise SystemExit("Resposta OSV paginada: revisar manualmente")
+              ids = [v["id"] for v in resultado.get("vulns", [])]
+              print(consulta["package"]["name"], consulta["version"], ids, flush=True)
+              bloqueios.extend(ids)
+          if bloqueios:
+              raise SystemExit("Avisos OSV exigem triagem: " + ", ".join(bloqueios))
       - name: Obter wheels fixadas, instalar sem indice e executar fixtures
         shell: python
         run: |
@@ -97,5 +117,5 @@ jobs:
               subprocess.run([*pip, "check"], check=True, env=env, timeout=30)
               subprocess.run([*pip, "list", "--format=freeze"], check=True, env=env, timeout=30)
               subprocess.run([str(py), "-B", "-W", "error::ResourceWarning",
-                              "-m", "unittest", "-v", "tests.unit.test_homologacao_k70_u2"],
+                              "-m", "unittest", "-v", "tools.homologacao_k70_u2.ensaios"],
                              check=True, env=env, timeout=120)

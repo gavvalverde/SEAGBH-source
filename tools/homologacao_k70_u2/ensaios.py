@@ -1,6 +1,6 @@
 """Ensaios TUF reais propostos: chaves efêmeras, sem rede, sem executáveis."""
 from datetime import datetime, timedelta, timezone
-from hashlib import sha256
+from hashlib import sha256, sha512
 from pathlib import Path
 import sys
 import tempfile
@@ -52,15 +52,16 @@ class Repositorio:
             root.add_key(signer.public_key, papel)
         return assinar(root, assinantes)
 
-    def publicar(self, versao=1, *, custom=None, expirar=None, papel_incorreto=False):
+    def publicar(self, versao=1, *, custom=None, expirar=None, papel_incorreto=False,
+                 hashes=None, incluir_alvo=True):
         def vence(papel):
             return self.agora - timedelta(days=1) if papel == expirar else self.validade
 
         digest = sha256(CONTEUDO).hexdigest()
-        alvo = TargetFile(len(CONTEUDO), {"sha256": digest}, CAMINHO,
+        alvo = TargetFile(len(CONTEUDO), {"sha256": digest} if hashes is None else hashes, CAMINHO,
                           {"custom": dict(CUSTOM if custom is None else custom)})
         targets = assinar(Targets(version=versao, expires=vence("targets"),
-                                  targets={CAMINHO: alvo}),
+                                  targets={CAMINHO: alvo} if incluir_alvo else {}),
                           [self.papeis["snapshot" if papel_incorreto else "targets"]])
         snapshot = assinar(Snapshot(version=versao, expires=vence("snapshot"),
                                    meta={"targets.json": MetaFile.from_data(
@@ -113,7 +114,7 @@ class LaboratorioTufTest(unittest.TestCase):
 
     def test_papel_errado_mesmo_com_metadados_consistentes(self):
         self.repo.publicar(papel_incorreto=True)
-        self.recusar(exceptions.RepositoryError)
+        self.recusar(exceptions.UnsignedMetadataError)
 
     def test_timestamp_expirado(self):
         self.repo.publicar(expirar="timestamp")
@@ -150,7 +151,38 @@ class LaboratorioTufTest(unittest.TestCase):
 
     def test_bytes_adulterados_mesmo_comprimento(self):
         self.repo.publicacoes[self.repo.url_alvo] = b"x" * len(CONTEUDO)
-        self.recusar(exceptions.RepositoryError)
+        self.recusar(exceptions.LengthOrHashMismatchError)
+
+    def test_todos_os_hashes_corretos(self):
+        self.repo.publicar(hashes={"sha256": sha256(CONTEUDO).hexdigest(),
+                                   "sha512": sha512(CONTEUDO).hexdigest()})
+        _, arquivo = self.verificar()
+        self.assertEqual(arquivo.read_bytes(), CONTEUDO)
+
+    def test_sha256_correto_mas_sha512_incorreto(self):
+        self.repo.publicar(hashes={"sha256": sha256(CONTEUDO).hexdigest(),
+                                   "sha512": "0" * 128})
+        self.recusar(exceptions.LengthOrHashMismatchError)
+
+    def test_bytes_menores_que_comprimento_assinado(self):
+        self.repo.publicacoes[self.repo.url_alvo] = CONTEUDO[:-1]
+        self.recusar(exceptions.LengthOrHashMismatchError)
+
+    def test_bytes_maiores_que_comprimento_assinado(self):
+        self.repo.publicacoes[self.repo.url_alvo] = CONTEUDO + b"x"
+        self.recusar(exceptions.DownloadLengthMismatchError)
+
+    def test_alvo_ausente_dos_metadados_autenticados(self):
+        self.repo.publicar(incluir_alvo=False)
+        with self.assertRaisesRegex(ValueError, "^alvo_ausente$"):
+            self.verificar()
+        self.assertFalse((self.pasta / "fixture.bin").exists())
+        self.assertNotIn(self.repo.url_alvo, self.transporte.consultas)
+
+    def test_alvo_ausente_do_transporte(self):
+        del self.repo.publicacoes[self.repo.url_alvo]
+        self.recusar(exceptions.DownloadHTTPError)
+        self.assertIn(self.repo.url_alvo, self.transporte.consultas)
 
     def test_alvo_autenticado_de_outro_canal(self):
         self.repo.publicar(custom=dict(CUSTOM, canal="beta"))
@@ -169,11 +201,36 @@ class LaboratorioTufTest(unittest.TestCase):
         self.verificar()
         self.assertIn(METADADOS + "2.root.json", self.transporte.consultas)
 
+    def test_raiz_rotacionada_persiste_apos_reabertura(self):
+        novas = [CryptoSigner.generate_ed25519() for _ in range(3)]
+        raiz2 = self.repo.raiz(2, novas, self.repo.raizes[:2] + novas[:2])
+        self.repo.publicacoes[METADADOS + "2.root.json"] = raiz2
+        self.cliente().refresh()
+        self.assertEqual((self.cache / "root.json").read_bytes(), raiz2)
+        # O servidor nao precisa fornecer novamente root 2: ela esta no cache.
+        del self.repo.publicacoes[METADADOS + "2.root.json"]
+        self.cliente(cache_existente=True).refresh()
+        self.assertNotIn(METADADOS + "2.root.json", self.transporte.consultas)
+        self.assertEqual((self.cache / "root.json").read_bytes(), raiz2)
+
+    def test_raiz_antiga_reapresentada_como_sucessora(self):
+        novas = [CryptoSigner.generate_ed25519() for _ in range(3)]
+        raiz2 = self.repo.raiz(2, novas, self.repo.raizes[:2] + novas[:2])
+        self.repo.publicacoes[METADADOS + "2.root.json"] = raiz2
+        self.cliente().refresh()
+        # Raiz de versao 1 assinada pelas chaves atuais: assinatura valida,
+        # mas versao invalida para o proximo passo de rotacao.
+        self.repo.publicacoes[METADADOS + "3.root.json"] = self.repo.raiz(
+            1, novas, novas[:2])
+        with self.assertRaises(exceptions.BadVersionNumberError):
+            self.cliente(cache_existente=True).refresh()
+        self.assertEqual((self.cache / "root.json").read_bytes(), raiz2)
+
     def test_rotacao_sem_limiar_anterior(self):
         novas = [CryptoSigner.generate_ed25519() for _ in range(3)]
         self.repo.publicacoes[METADADOS + "2.root.json"] = self.repo.raiz(
             2, novas, self.repo.raizes[:1] + novas[:2])
-        self.recusar(exceptions.RepositoryError)
+        self.recusar(exceptions.UnsignedMetadataError)
 
     def test_rotacao_sem_limiar_novo(self):
         novas = [CryptoSigner.generate_ed25519() for _ in range(3)]
@@ -192,7 +249,7 @@ class LaboratorioTufTest(unittest.TestCase):
         self.repo.publicar(versao=2)
         self.cliente().refresh()
         self.repo.publicacoes = antigo
-        with self.assertRaises(exceptions.RepositoryError):
+        with self.assertRaises(exceptions.BadVersionNumberError):
             self.cliente(cache_existente=True).refresh()
         self.assertFalse((self.pasta / "fixture.bin").exists())
 
