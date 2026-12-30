@@ -2230,5 +2230,211 @@ class ProvisionamentoDiarioWindowsTest(unittest.TestCase):
         self.assertEqual(banco.read_bytes(), b"")
 
 
+class CustodiaDiarioTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_custodia as c
+        from struct import pack
+        self.c = c
+        self.origem = c.IdentidadeArmazenamento(
+            "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\privada",
+            "S-1-5-21-1-2-3-1001", 7, 11, 12, 13)
+        self.args = dict(inscricao="1" * 32, identidade_esperada=self.origem,
+                         escopo=c.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64"),
+                         caminho="equipalvo.exe")
+        banco = b"SQLite format 3\x00" + b"\x02\x00\x01\x01" + bytes(492)
+        journal = bytes.fromhex("d9d505f920a163d7") + pack(">5I", 1, 5, 1, 512, 512)
+        journal += bytes(484) + pack(">I", 1) + bytes(512) + pack(">I", 5)
+        self.captura = c.CapturaDiario(self.origem, 14, banco, journal)
+        self.digest = c.vincular_captura(**self.args, captura=self.captura).sha256_evidencia
+        self.arquivo = c._nome(self.origem.nome, self.digest)
+        self.dados = c._CAB.pack(c._MAGIC, 14, len(banco), len(journal)) + banco + journal
+        self.recibo = c.ReciboCustodia(self.digest, 15)
+
+    def backend(self, falha=None):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        arquivos, ativos = {}, set()
+        cadeia_ativa = False
+
+        @contextmanager
+        def abrir(nome, *, diretorio, criar=False, escrever=False):
+            self.assertTrue(cadeia_ativa)
+            self.assertEqual(nome, self.arquivo)
+            self.assertFalse(diretorio)
+            self.assertEqual(criar, escrever)
+            if criar:
+                if nome in arquivos:
+                    raise self.c.trava.ErroTravaAtualizacao("criacao_exclusiva")
+                arquivos[nome] = b""
+            self.assertIn(nome, arquivos)
+            ativos.add(nome)
+            try:
+                yield nome
+            finally:
+                ativos.remove(nome)
+
+        def identidade(h, *, diretorio, vazio=True):
+            self.assertIn(h, ativos)
+            if vazio:
+                self.assertEqual(arquivos[h], b"")
+            return 7, 16 if falha == "id" else 15
+
+        def validar_acl(h, sid, *, diretorio):
+            if falha == "acl":
+                raise self.c.trava.ErroTravaAtualizacao("acl")
+
+        def escrever(h, dados):
+            self.assertIn(h, ativos)
+            arquivos[h] = dados[:10] if falha == "escrita" else dados
+            if falha == "escrita":
+                raise self.c.trava.ErroTravaAtualizacao("escrita")
+
+        def ler(h, limite):
+            self.assertIn(h, ativos)
+            return arquivos[h] + (b"x" if falha == "releitura" else b"")
+
+        win = SimpleNamespace(abrir=abrir, identidade=identidade, nome=lambda h: h,
+                              validar_acl=validar_acl, escrever_novo=escrever, ler_limitado=ler)
+
+        @contextmanager
+        def cadeia(pasta):
+            nonlocal cadeia_ativa
+            cadeia_ativa = True
+            try:
+                yield win, self.origem.nome, self.origem.sid, 7, 11, 12
+            finally:
+                cadeia_ativa = False
+                self.assertFalse(ativos)
+
+        return cadeia, arquivos
+
+    def test_persistencia_releitura_e_recibo_externo(self):
+        cadeia, arquivos = self.backend()
+        with patch.object(self.c.trava, "_cadeia", cadeia), patch.object(self.c, "_capturar", return_value=self.captura):
+            self.assertEqual(self.c.custodiar("fixture", **self.args), self.recibo)
+            self.assertEqual(arquivos, {self.arquivo: self.dados})
+            self.assertEqual(self.c.ler_custodia("fixture", **self.args, recibo=self.recibo), self.captura)
+            with self.assertRaisesRegex(self.c.trava.ErroTravaAtualizacao, "^criacao_exclusiva$"):
+                self.c.custodiar("fixture", **self.args)
+            self.assertEqual(arquivos, {self.arquivo: self.dados})
+
+    def test_falhas_preservam_residuos_sem_recibo(self):
+        for falha, erro in (("acl", "acl"), ("escrita", "escrita"), ("releitura", "persistencia_custodia")):
+            cadeia, arquivos = self.backend(falha)
+            with self.subTest(falha=falha), patch.object(self.c.trava, "_cadeia", cadeia), \
+                    patch.object(self.c, "_capturar", return_value=self.captura):
+                with self.assertRaisesRegex(self.c.trava.ErroTravaAtualizacao, "^" + erro + "$"):
+                    self.c.custodiar("fixture", **self.args)
+                antes = dict(arquivos)
+                self.assertIn(self.arquivo, antes)
+                with self.assertRaisesRegex(self.c.trava.ErroTravaAtualizacao, "^criacao_exclusiva$"):
+                    self.c.custodiar("fixture", **self.args)
+                self.assertEqual(arquivos, antes)
+
+    def test_recusa_id_ou_contexto_divergente(self):
+        cadeia, arquivos = self.backend("id")
+        arquivos[self.arquivo] = self.dados
+        with patch.object(self.c.trava, "_cadeia", cadeia):
+            with self.assertRaisesRegex(self.c.trava.ErroTravaAtualizacao, "^vinculo_custodia$"):
+                self.c.ler_custodia("fixture", **self.args, recibo=self.recibo)
+        cadeia, arquivos = self.backend()
+        arquivos[self.arquivo] = self.dados
+        args = dict(self.args, inscricao="2" * 32)
+        with patch.object(self.c.trava, "_cadeia", cadeia):
+            with self.assertRaisesRegex(ValueError, "^digest_custodia$"):
+                self.c.ler_custodia("fixture", **args, recibo=self.recibo)
+
+    def test_recusa_truncamento_extensao_e_adulteracao(self):
+        for dados in (self.dados[:-1], self.dados + b"x", b"X" + self.dados[1:]):
+            with self.assertRaisesRegex(ValueError, "^formato_custodia$"):
+                self.c._decodificar(dados, self.args, self.recibo)
+        dados = bytearray(self.dados)
+        dados[self.c._CAB.size + 511] ^= 1
+        with self.assertRaisesRegex(ValueError, "^digest_custodia$"):
+            self.c._decodificar(bytes(dados), self.args, self.recibo)
+
+    def test_captura_invalida_nao_cria_pacote(self):
+        from dataclasses import replace
+        cadeia, arquivos = self.backend()
+        with patch.object(self.c.trava, "_cadeia", cadeia), \
+                patch.object(self.c, "_capturar", return_value=replace(self.captura, journal=b"x")):
+            with self.assertRaises(ValueError):
+                self.c.custodiar("fixture", **self.args)
+        self.assertEqual(arquivos, {})
+
+
+@unittest.skipUnless(os.name == "nt", "Custodia por handles exclusiva do Windows")
+class CustodiaDiarioWindowsTest(unittest.TestCase):
+    def setUp(self):
+        from core import _acl_historico_windows as acl
+        from contextlib import contextmanager, ExitStack
+        fixture = CustodiaDiarioTest()
+        fixture.setUp()
+        self.c = fixture.c
+        self.win = self.c.trava._Windows()
+        self.sid = acl.operador()
+        self.pasta = Path(self.enterContext(tempfile.TemporaryDirectory())) / "privada"
+        acl.criar_privado(self.pasta, self.sid)
+        self.lock = self.pasta / "atualizacao.lock"
+        self.lock.touch(exist_ok=False)
+        self.banco = self.pasta / "estado-atualizacao.sqlite3"
+        self.journal = self.pasta / "estado-atualizacao.sqlite3-journal"
+        self.banco.write_bytes(fixture.captura.banco)
+        self.journal.write_bytes(fixture.captura.journal)
+
+        @contextmanager
+        def cadeia(pasta):
+            with ExitStack() as pilha:
+                w = self.win
+                h = pilha.enter_context(w.abrir(pasta, diretorio=True, estabilizar=True))
+                v, i = w.identidade(h, diretorio=True)
+                w.validar_acl(h, self.sid, diretorio=True)
+                nome = w.nome(h)
+                l = pilha.enter_context(w.abrir(nome + "\\atualizacao.lock", diretorio=False))
+                vl, il = w.identidade(l, diretorio=False)
+                self.assertEqual(v, vl)
+                w.validar_acl(l, self.sid, diretorio=False)
+                yield w, nome, self.sid, v, i, il
+
+        with cadeia(self.pasta) as info, self.win.abrir(self.banco, diretorio=False) as h:
+            v, ib = self.win.identidade(h, diretorio=False, vazio=False)
+            self.assertEqual(v, info[3])
+            identidade = self.c.IdentidadeArmazenamento(*info[1:], ib)
+        self.args = dict(fixture.args, identidade_esperada=identidade)
+        self.original = (self.banco.read_bytes(), self.journal.read_bytes())
+        self.enterContext(patch.object(self.c.trava, "_cadeia", cadeia))
+
+    def test_captura_gravacao_e_releitura_real_sem_sqlite(self):
+        recibo = self.c.custodiar(self.pasta, **self.args)
+        c = self.c.ler_custodia(self.pasta, **self.args, recibo=recibo)
+        self.assertEqual((c.banco, c.journal), self.original)
+        arquivo = self.pasta / ("evidencia-" + recibo.sha256_evidencia + ".bin")
+        antes = arquivo.read_bytes()
+        with self.assertRaisesRegex(self.c.trava.ErroTravaAtualizacao, "^criacao_exclusiva$"):
+            self.c.custodiar(self.pasta, **self.args)
+        self.assertEqual(arquivo.read_bytes(), antes)
+        self.assertEqual((self.banco.read_bytes(), self.journal.read_bytes()), self.original)
+        adulterado = bytearray(antes)
+        adulterado[self.c._CAB.size + 511] ^= 1
+        arquivo.write_bytes(adulterado)
+        with self.assertRaisesRegex(ValueError, "^digest_custodia$"):
+            self.c.ler_custodia(self.pasta, **self.args, recibo=recibo)
+        self.assertEqual((self.banco.read_bytes(), self.journal.read_bytes()), self.original)
+
+    def test_hardlink_e_substituicao_recusados(self):
+        recibo = self.c.custodiar(self.pasta, **self.args)
+        arquivo = self.pasta / ("evidencia-" + recibo.sha256_evidencia + ".bin")
+        alias = self.pasta / "alias.bin"
+        os.link(arquivo, alias)
+        with self.assertRaisesRegex(self.c.trava.ErroTravaAtualizacao, "^objeto$"):
+            self.c.ler_custodia(self.pasta, **self.args, recibo=recibo)
+        alias.unlink()
+        arquivo.rename(alias)
+        arquivo.write_bytes(alias.read_bytes())
+        with self.assertRaisesRegex(self.c.trava.ErroTravaAtualizacao, "^vinculo_custodia$"):
+            self.c.ler_custodia(self.pasta, **self.args, recibo=recibo)
+        self.assertEqual((self.banco.read_bytes(), self.journal.read_bytes()), self.original)
+
+
 if __name__ == "__main__":
     unittest.main()
