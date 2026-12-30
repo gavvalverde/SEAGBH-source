@@ -2436,5 +2436,204 @@ class CustodiaDiarioWindowsTest(unittest.TestCase):
         self.assertEqual((self.banco.read_bytes(), self.journal.read_bytes()), self.original)
 
 
+class AuthenticodeSnapshotTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_autenticode as a
+        self.a = a
+        self.pasta = r"C:\privada"
+        self.identidade = a.IdentidadeArmazenamento(
+            "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\privada",
+            "S-1-5-21-1-2-3-1001", 7, 11, 12, 13)
+        self.escopo = a.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64")
+        self.piso = a.PisoAtualizacao(self.escopo, 7)
+        self.alvo = a.AlvoCandidato(self.escopo, "equipalvo.exe", 8, 7, sha256(b"fixture").hexdigest())
+        self.baixado = a.CandidatoBaixadoTUF(self.alvo, self.pasta + "\\candidato-8\\alvo.bin", "a" * 64)
+        self.politica = a.PoliticaPublicador(self.escopo, ("b" * 64,))
+        self.args = dict(baixado=self.baixado, identidade_esperada=self.identidade,
+                         piso=self.piso, caminho=self.alvo.caminho, politica=self.politica,
+                         sha256_cache_esperado="a" * 64)
+
+    def backend(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        ativos = set()
+        d = self.identidade.nome + "\\candidato-8"
+        f = d + "\\alvo.bin"
+
+        @contextmanager
+        def abrir(nome, *, diretorio, estabilizar=False, somente_leitura=False):
+            self.assertEqual((nome, estabilizar, somente_leitura), (d, True, False) if diretorio else (f, False, True))
+            ativos.add(nome)
+            try:
+                yield nome
+            finally:
+                ativos.remove(nome)
+
+        def hash_sha256(h, tamanho):
+            self.assertEqual(ativos, {d, f})
+            self.assertEqual(tamanho, 7)
+            return self.alvo.sha256
+
+        w = SimpleNamespace(abrir=abrir, identidade=Mock(side_effect=lambda h, **kw: (7, 14 if h == d else 15)),
+                            nome=lambda h: h, validar_acl=Mock(), hash_sha256=Mock(side_effect=hash_sha256))
+        cadeia = w, self.identidade.nome, self.identidade.sid, 7, 11, 12
+        return w, cadeia, ativos, f
+
+    def test_contexto_e_politica_estritos(self):
+        from dataclasses import replace
+        a = self.a
+        self.assertEqual(a._contexto(self.pasta, self.baixado, self.identidade, self.piso,
+                                     self.alvo.caminho, self.politica, "a" * 64), "candidato-8")
+        for campo, valor in (("certificados", ()), ("certificados", ("x" * 64,)),
+                             ("certificados", ("b" * 64, "b" * 64))):
+            with self.subTest(valor=valor), self.assertRaises(a.ErroAssinaturaAtualizacao):
+                replace(self.politica, **{campo: valor})
+        with patch.object(a.trava, "_cadeia") as cadeia:
+            for args in (dict(sha256_cache_esperado="c" * 64),
+                         dict(baixado=replace(self.baixado, arquivo=r"C:\outra\alvo.bin")),
+                         dict(piso=replace(self.piso, sequencia=8)), dict(caminho="outro.exe")):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    a.verificar_snapshot(self.pasta, **dict(self.args, **args))
+            cadeia.assert_not_called()
+
+    def test_mesmo_handle_e_releitura(self):
+        w, cadeia, ativos, f = self.backend()
+        def consultar(nome, h):
+            self.assertEqual(nome, f)
+            self.assertEqual(h, f)
+            self.assertIn(f, ativos)
+            self.assertEqual(w.hash_sha256.call_count, 1)
+            return "b" * 64
+        r = self.a._verificar(cadeia, self.baixado, self.identidade, self.politica, "candidato-8", consultar)
+        self.assertEqual((r.id_diretorio, r.id_arquivo, r.sha256_certificado), (14, 15, "b" * 64))
+        self.assertEqual(w.hash_sha256.call_count, 2)
+        self.assertFalse(ativos)
+
+    def test_recusa_bytes_publicador_e_troca_de_id(self):
+        for falha in ("bytes_antes", "publicador", "bytes_depois", "identidade"):
+            with self.subTest(falha=falha):
+                w, cadeia, ativos, _ = self.backend()
+                assinatura = Mock(return_value="c" * 64 if falha == "publicador" else "b" * 64)
+                if falha == "bytes_antes":
+                    w.hash_sha256.side_effect = None
+                    w.hash_sha256.return_value = "0" * 64
+                elif falha == "bytes_depois":
+                    w.hash_sha256.side_effect = [self.alvo.sha256, "0" * 64]
+                elif falha == "identidade":
+                    w.identidade.side_effect = [(7, 14), (7, 15), (7, 14), (7, 16)]
+                with self.assertRaises(self.a.ErroAssinaturaAtualizacao):
+                    self.a._verificar(cadeia, self.baixado, self.identidade, self.politica, "candidato-8", assinatura)
+                self.assertEqual(assinatura.call_count, 0 if falha == "bytes_antes" else 1)
+                self.assertFalse(ativos)
+
+    def test_wintrust_recusa_nao_zero_e_fecha_estado(self):
+        from ctypes import cast, POINTER
+        a = self.a
+        w = object.__new__(a._WinTrust)
+        estados = []
+        def verificar(hwnd, guid, dados):
+            d = cast(dados, POINTER(a._Trust)).contents
+            estados.append(d.action)
+            self.assertEqual(d.flags, 0x7880)
+            self.assertEqual(d.file.contents.handle, 42)
+            return 1 if d.action == 1 else 0
+        w.verify = verificar
+        w.provider = Mock()
+        with self.assertRaisesRegex(a.ErroAssinaturaAtualizacao, "^winverifytrust$"):
+            w.consultar("fixture", 42)
+        self.assertEqual(estados, [1, 2])
+        w.provider.assert_not_called()
+
+    def test_wintrust_recusa_assinaturas_ambiguas(self):
+        from ctypes import cast, POINTER
+        a = self.a
+        for secondary, verified in ((1, 0), (0, 1), (0xffffffff, 0)):
+            w = object.__new__(a._WinTrust)
+            estados = []
+            def verificar(hwnd, guid, dados):
+                d = cast(dados, POINTER(a._Trust)).contents
+                estados.append(d.action)
+                d.state = 42
+                d.settings.contents.secondary = secondary
+                d.settings.contents.verified = verified
+                return 0
+            w.verify = verificar
+            w.provider = Mock()
+            with self.assertRaisesRegex(a.ErroAssinaturaAtualizacao, "^assinatura_unica$"):
+                w.consultar("fixture", 42)
+            self.assertEqual(estados, [1, 2])
+            w.provider.assert_not_called()
+
+    def test_wintrust_extrai_certificado_da_cadeia_aceita(self):
+        from ctypes import sizeof, pointer, create_string_buffer, cast, POINTER, c_char_p, c_void_p
+        a = self.a
+        w = object.__new__(a._WinTrust)
+        dados = create_string_buffer(b"certificado-fixture")
+        cert = a._Cert(1, cast(dados, c_void_p), 19, None, None)
+        pc = a._ProviderCert(sizeof(a._ProviderCert), pointer(cert))
+        chain = a._Chain(sizeof(a._Chain), 0, 0)
+        info = a._SignerInfo()
+        info.hash.oid = a._SHA256
+        s = a._Signer()
+        s.size, s.cert_count, s.info, s.chain = sizeof(a._Signer), 1, pointer(info), pointer(chain)
+        w.cert = Mock(return_value=pointer(pc))
+        oids = (c_char_p * 1)(a._CODE)
+        def eku(cert_ptr, flags, buf, size):
+            self.assertEqual(flags, 2)
+            cast(size, POINTER(a.D)).contents.value = sizeof(a._Usage)
+            if buf is not None:
+                u = cast(buf, POINTER(a._Usage)).contents
+                u.count, u.oids = 1, cast(oids, POINTER(c_char_p))
+            return 1
+        w.eku = eku
+        self.assertEqual(w._certificado(pointer(s), a._CODE), sha256(b"certificado-fixture").hexdigest())
+        with self.assertRaisesRegex(a.ErroAssinaturaAtualizacao, "^eku$"):
+            w._certificado(pointer(s), a._TIMESTAMP)
+        chain.error = 0x40
+        with self.assertRaisesRegex(a.ErroAssinaturaAtualizacao, "^cadeia_assinatura$"):
+            w._certificado(pointer(s), a._CODE)
+
+
+@unittest.skipUnless(os.name == "nt", "WinTrust e NTFS nativos")
+class AuthenticodeSnapshotWindowsTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_autenticode as a
+        from core import _acl_historico_windows as acl
+        self.a = a
+        self.pasta = Path(self.enterContext(tempfile.TemporaryDirectory())) / "privada"
+        self.sid = acl.operador()
+        acl.criar_privado(self.pasta, self.sid)
+        self.win = a.trava._Windows()
+        self.arquivo = self.pasta / "alvo.bin"
+        self.arquivo.write_bytes(b"fixture" * 10000)
+
+    def test_hash_handle_repetido_e_recusa_escrita(self):
+        w = self.win
+        with w.abrir(self.arquivo, diretorio=False, somente_leitura=True) as h:
+            self.assertEqual(w.hash_sha256(h, 70000), sha256(b"fixture" * 10000).hexdigest())
+            self.assertEqual(w.hash_sha256(h, 70000), sha256(b"fixture" * 10000).hexdigest())
+            with self.assertRaises(self.a.trava.ErroTravaAtualizacao):
+                w.hash_sha256(h, 69999)
+            with self.assertRaises(OSError):
+                self.arquivo.write_bytes(b"alteracao")
+            with self.assertRaises(OSError):
+                self.arquivo.unlink()
+        self.assertEqual(self.arquivo.read_bytes(), b"fixture" * 10000)
+
+    def test_wintrust_real_recusa_arquivo_sem_assinatura(self):
+        with self.win.abrir(self.arquivo, diretorio=False, somente_leitura=True) as h:
+            with self.assertRaises(self.a.ErroAssinaturaAtualizacao):
+                self.a._WinTrust().consultar(self.win.nome(h), h)
+        self.assertEqual(self.arquivo.read_bytes(), b"fixture" * 10000)
+
+    def test_acl_filho_herdada_privada_sem_alterar_padrao(self):
+        filho = self.pasta / "candidato-8"
+        filho.mkdir()
+        with self.win.abrir(filho, diretorio=True, estabilizar=True) as h:
+            with self.assertRaises(self.a.trava.ErroTravaAtualizacao):
+                self.win.validar_acl(h, self.sid, diretorio=True)
+            self.win.validar_acl(h, self.sid, diretorio=True, filho_privado=True)
+
+
 if __name__ == "__main__":
     unittest.main()
