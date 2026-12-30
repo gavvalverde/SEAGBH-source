@@ -80,7 +80,7 @@ class _Windows:
     """APIs nativas carregadas apenas no Windows; helpers ACL já existentes."""
 
     def __init__(self):
-        from ctypes import POINTER, Structure, WinDLL, c_void_p
+        from ctypes import POINTER, Structure, WinDLL, c_longlong, c_void_p
         from ctypes.wintypes import BOOL, DWORD, FILETIME, HANDLE, LPCWSTR, LPWSTR, WORD
         from . import _acl_historico_windows as acl
 
@@ -101,6 +101,11 @@ class _Windows:
         self._tipo = api(kernel, "GetFileType", DWORD, HANDLE)
         self._ler = api(kernel, "ReadFile", BOOL, HANDLE, c_void_p, DWORD,
                         POINTER(DWORD), c_void_p)
+        self._escrever = api(kernel, "WriteFile", BOOL, HANDLE, c_void_p, DWORD,
+                             POINTER(DWORD), c_void_p)
+        self._flush = api(kernel, "FlushFileBuffers", BOOL, HANDLE)
+        self._posicionar = api(kernel, "SetFilePointerEx", BOOL, HANDLE, c_longlong,
+                               POINTER(c_longlong), DWORD)
         self._atributos = api(kernel, "GetFileAttributesW", DWORD, LPCWSTR)
         self._nome = api(kernel, "GetFinalPathNameByHandleW", DWORD, HANDLE,
                          LPWSTR, DWORD, DWORD)
@@ -109,7 +114,7 @@ class _Windows:
                               ptr, ptr, ptr, ptr, ptr)
 
     @contextmanager
-    def abrir(self, caminho, *, diretorio, estabilizar=False, criar=False):
+    def abrir(self, caminho, *, diretorio, estabilizar=False, criar=False, escrever=False):
         from ctypes import c_void_p, get_last_error
         # READ_CONTROL + FILE_READ_ATTRIBUTES; trava com GENERIC_READ para
         # garantir conflito de compartilhamento com outro participante.
@@ -118,6 +123,10 @@ class _Windows:
             acesso |= 1  # FILE_LIST_DIRECTORY, participa das regras de share.
         compartilhamento = 3 if diretorio or estabilizar else 0  # nunca FILE_SHARE_DELETE
         flags = 0x00200000 | (0x02000000 if diretorio else 0)
+        if escrever:
+            if not criar or diretorio or estabilizar:
+                raise ErroTravaAtualizacao("criacao_exclusiva")
+            acesso |= 0x40000000  # GENERIC_WRITE, somente CREATE_NEW e share zero
         if criar and diretorio:
             raise ErroTravaAtualizacao("criacao_exclusiva")
         # CREATE_NEW, nunca OPEN_ALWAYS/CREATE_ALWAYS; ACL herdada do pai privado.
@@ -157,6 +166,25 @@ class _Windows:
         _validar_objeto(self._tipo(h), info.atributos, info.links,
                         (info.alto << 32) | info.baixo, diretorio=diretorio, vazio=vazio)
         return info.volume, (info.id_alto << 32) | info.id_baixo
+
+    def escrever_novo(self, h, dados):
+        """Handle sincrono novo e exclusivo; flush e reposicionamento para releitura."""
+        from ctypes import byref, create_string_buffer
+        from ctypes.wintypes import DWORD
+        self.identidade(h, diretorio=False)  # exige arquivo vazio
+        if type(dados) is not bytes or not dados:
+            raise ErroTravaAtualizacao("escrita")
+        for inicio in range(0, len(dados), 65536):
+            trecho = dados[inicio:inicio + 65536]
+            buffer = create_string_buffer(trecho)
+            quantidade = DWORD()
+            if (not self._escrever(h, buffer, len(trecho), byref(quantidade), None)
+                    or quantidade.value != len(trecho)):
+                raise ErroTravaAtualizacao("escrita")
+        if not self._flush(h):
+            raise ErroTravaAtualizacao("flush_custodia")
+        if not self._posicionar(h, 0, None, 0):
+            raise ErroTravaAtualizacao("posicao_custodia")
 
     def ler_limitado(self, h, limite):
         """Le handle sincrono recem-aberto, sem reabrir por nome."""
