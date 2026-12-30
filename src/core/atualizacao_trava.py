@@ -135,10 +135,19 @@ class _Windows:
                 raise ErroTravaAtualizacao("fechamento")
 
     def criar_diretorio_exclusivo(self, nome, sid):
+        from ctypes import byref, c_void_p, sizeof
+        a = self._acl
+        descritor = c_void_p()
+        regra = f"O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"
+        if not a._sddl(regra, 1, byref(descritor), None):
+            raise ErroTravaAtualizacao("criacao_diretorio")
         try:
-            self._acl.criar_privado(nome, sid, exclusivo=True)
-        except OSError:
-            raise ErroTravaAtualizacao("criacao_diretorio") from None
+            atributos = a._Atributos(sizeof(a._Atributos), descritor, False)
+            # Qualquer erro, inclusive ERROR_ALREADY_EXISTS, impede bootstrap.
+            if not a._criar(str(nome), byref(atributos)):
+                raise ErroTravaAtualizacao("criacao_diretorio")
+        finally:
+            a._liberar(descritor)
 
     def identidade(self, h, *, diretorio, vazio=True):
         from ctypes import byref
