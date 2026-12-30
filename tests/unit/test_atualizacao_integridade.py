@@ -860,5 +860,159 @@ class AncoraAutenticidadeTest(unittest.TestCase):
         self.assertFalse(self.arquivo.exists())
 
 
+class TravaAutenticidadeTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_trava as t
+        self.t = t
+        self.sid = "S-1-5-21-1-2-3-1001"
+
+    def test_caminho_windows_estrito(self):
+        t = self.t
+        self.assertEqual(str(t._caminho(r"C:\Area privada\estado")),
+                         r"C:\Area privada\estado")
+        for caminho in (r"C:relativo", r"\raiz", r"\\servidor\share\pasta",
+                        r"\\?\C:\pasta", r"C:\pasta\..\outra", r"C:\pasta.",
+                        r"C:\pasta ", r"C:\pasta:fluxo", r"C:\NUL.txt",
+                        r"C:\pasta\\outra", "C:\\", "C:/pasta", None, b"C:\\pasta"):
+            with self.subTest(caminho=caminho), self.assertRaises(t.ErroTravaAtualizacao):
+                t._caminho(caminho)
+
+    def test_objeto_recusa_alias_tipo_e_conteudo(self):
+        t = self.t
+        t._validar_objeto(1, 0, 1, 0, diretorio=False)
+        t._validar_objeto(1, 0x10, 1, 0, diretorio=True)
+        for dados in ((2, 0, 1, 0), (1, 0x400, 1, 0), (1, 0x10, 1, 0),
+                      (1, 0, 2, 0), (1, 0, 0, 0), (1, 0, 1, 1)):
+            with self.subTest(dados=dados), self.assertRaises(t.ErroTravaAtualizacao):
+                t._validar_objeto(*dados, diretorio=False)
+        with self.assertRaises(t.ErroTravaAtualizacao):
+            t._validar_objeto(1, 0x410, 1, 0, diretorio=True)
+
+    def test_acl_recusa_concessao_dono_e_heranca_inseguros(self):
+        t, sid = self.t, self.sid
+        aceita = [(0, 3, t._TOTAL, sid), (0, 3, t._TOTAL, t._SISTEMA)]
+        t._validar_descritor(sid, True, aceita, sid, diretorio=True)
+        t._validar_descritor(sid, False, [(0, 16, t._TOTAL, sid)], sid, diretorio=False)
+        for dono, protegido, aces in (
+                ("S-1-1-0", True, aceita), (sid, False, aceita), (sid, True, []),
+                (sid, True, aceita + [(0, 0, 1, "S-1-1-0")]),
+                (sid, True, aceita + [(1, 0, 1, sid)]),
+                (sid, True, [(0, 1, t._TOTAL, sid)]),
+                (sid, True, [(0, 11, t._TOTAL, sid)]),
+                (sid, True, [(0, 3, 1, sid)])):
+            with self.subTest(dono=dono, protegido=protegido, aces=aces), \
+                    self.assertRaises(t.ErroTravaAtualizacao):
+                t._validar_descritor(dono, protegido, aces, sid, diretorio=True)
+
+    @unittest.skipIf(os.name == "nt", "Recusa de plataforma fora do Windows")
+    def test_plataforma_sem_fallback(self):
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^plataforma$"):
+            with self.t.adquirir(r"C:\pasta"):
+                self.fail("nao pode adquirir fora do Windows")
+
+
+@unittest.skipUnless(os.name == "nt", "Trava nativa exclusiva do Windows")
+class TravaAutenticidadeWindowsTest(unittest.TestCase):
+    def setUp(self):
+        from core import _acl_historico_windows as acl
+        from core import atualizacao_trava as t
+        self.t = t
+        pai = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.pasta = pai / "privada"
+        acl.criar_privado(self.pasta, acl.operador())
+        self.arquivo = self.pasta / "atualizacao.lock"
+        self.arquivo.touch(exist_ok=False)
+
+    def filho(self, *, morrer=False):
+        import subprocess
+        codigo = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from core.atualizacao_trava import adquirir, ErroTravaAtualizacao
+try:
+    with adquirir(sys.argv[2]):
+        if sys.argv[3] == '1':
+            os._exit(42)
+except ErroTravaAtualizacao as erro:
+    if str(erro) != 'ocupada':
+        raise
+    sys.exit(3)
+"""
+        raiz = str(Path(__file__).resolve().parents[2] / "src")
+        return subprocess.run([sys.executable, "-B", "-c", codigo, raiz,
+                               str(self.pasta), str(int(morrer))],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_exclusao_entre_processos_e_liberacao(self):
+        with self.t.adquirir(self.pasta):
+            r = self.filho()
+            self.assertEqual(r.returncode, 3, r.stderr)
+            with self.assertRaises(OSError):
+                self.arquivo.rename(self.pasta / "outro.lock")
+        r = self.filho()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.arquivo.read_bytes(), b"")
+
+    def test_morte_processo_libera_handle_sem_apagar_arquivo(self):
+        r = self.filho(morrer=True)
+        self.assertEqual(r.returncode, 42, r.stderr)
+        with self.t.adquirir(self.pasta):
+            pass
+        self.assertTrue(self.arquivo.is_file())
+
+    def test_excecao_libera_handle(self):
+        with self.assertRaisesRegex(RuntimeError, "^fixture$"):
+            with self.t.adquirir(self.pasta):
+                raise RuntimeError("fixture")
+        with self.t.adquirir(self.pasta):
+            pass
+
+    def test_ausente_nao_cria_e_conteudo_nao_modifica(self):
+        self.arquivo.unlink()
+        with self.assertRaises(self.t.ErroTravaAtualizacao):
+            with self.t.adquirir(self.pasta):
+                self.fail("arquivo ausente")
+        self.assertFalse(self.arquivo.exists())
+        self.arquivo.write_bytes(b"fixture")
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^objeto$"):
+            with self.t.adquirir(self.pasta):
+                self.fail("arquivo nao vazio")
+        self.assertEqual(self.arquivo.read_bytes(), b"fixture")
+
+    def test_hardlink_real_recusado(self):
+        alias = self.pasta / "alias.lock"
+        os.link(self.arquivo, alias)
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^objeto$"):
+            with self.t.adquirir(self.pasta):
+                self.fail("hardlink")
+        alias.unlink()
+        with self.t.adquirir(self.pasta):
+            pass
+
+    def test_acl_real_com_concessao_externa_recusada(self):
+        import subprocess
+        r = subprocess.run(["icacls", str(self.arquivo), "/grant", "*S-1-1-0:(R)"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^acl$"):
+            with self.t.adquirir(self.pasta):
+                self.fail("DACL ampla")
+
+    def test_junction_real_na_raiz_recusada(self):
+        import subprocess
+        alias = self.pasta.parent / "junction"
+        r = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J",
+                            str(alias), str(self.pasta)], capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        try:
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^objeto$"):
+                with self.t.adquirir(alias):
+                    self.fail("junction")
+        finally:
+            alias.rmdir()
+        self.assertTrue(self.arquivo.is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
