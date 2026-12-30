@@ -2447,7 +2447,7 @@ class AuthenticodeSnapshotTest(unittest.TestCase):
         self.escopo = a.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64")
         self.piso = a.PisoAtualizacao(self.escopo, 7)
         self.alvo = a.AlvoCandidato(self.escopo, "equipalvo.exe", 8, 7, sha256(b"fixture").hexdigest())
-        self.baixado = a.CandidatoBaixadoTUF(self.alvo, self.pasta + "\\candidato-8\\alvo.bin", "a" * 64)
+        self.baixado = a.CandidatoBaixadoTUF(self.alvo, self.identidade.nome + "\\candidato-8\\alvo.bin", "a" * 64)
         self.politica = a.PoliticaPublicador(self.escopo, ("b" * 64,))
         self.args = dict(baixado=self.baixado, identidade_esperada=self.identidade,
                          piso=self.piso, caminho=self.alvo.caminho, politica=self.politica,
@@ -2495,6 +2495,63 @@ class AuthenticodeSnapshotTest(unittest.TestCase):
                 with self.subTest(args=args), self.assertRaises(ValueError):
                     a.verificar_snapshot(self.pasta, **dict(self.args, **args))
             cadeia.assert_not_called()
+
+    def test_aquisicao_protegida_usa_nome_guid_e_trava(self):
+        from contextlib import contextmanager
+        a = self.a
+        w, cadeia, ativos, f = self.backend()
+        w.criar_diretorio_exclusivo = Mock()
+        d = self.identidade.nome + "\\candidato-8"
+        retida = False
+
+        @contextmanager
+        def abrir_cadeia(pasta):
+            nonlocal retida
+            self.assertEqual(pasta, self.pasta)
+            retida = True
+            try:
+                yield cadeia
+            finally:
+                retida = False
+
+        def adquirir(nome, **kw):
+            self.assertTrue(retida)
+            self.assertEqual(nome, self.identidade.nome)
+            with kw["preparar_destino"](d):
+                self.assertEqual(ativos, {d})
+                w.criar_diretorio_exclusivo.assert_called_once_with(d, self.identidade.sid)
+            self.assertFalse(ativos)
+            return self.baixado
+
+        politica = a.PoliticaDistribuicaoTUF("https://example.invalid/metadata/",
+                                           "https://example.invalid/targets/", "d" * 64)
+        args = dict(identidade_esperada=self.identidade, politica=politica, raiz_inicial=b"fixture",
+                    escopo=self.escopo, piso=self.piso, caminho=self.alvo.caminho,
+                    sha256_cache_esperado=None, confirmar_cache=lambda *_: True)
+        with patch.object(a.trava, "_cadeia", abrir_cadeia), \
+                patch.object(a, "_transporte_https", return_value=object()), \
+                patch.object(a, "_adquirir_tuf", side_effect=adquirir) as chamada:
+            self.assertEqual(a.adquirir_tuf_protegido(self.pasta, **args), self.baixado)
+            from dataclasses import replace
+            args["identidade_esperada"] = replace(self.identidade, trava=99)
+            with self.assertRaisesRegex(a.ErroAssinaturaAtualizacao, "^identidade_snapshot$"):
+                a.adquirir_tuf_protegido(self.pasta, **args)
+            chamada.assert_called_once()
+        self.assertFalse(retida)
+
+    def test_provisionamento_recusa_caminho_e_existente(self):
+        a = self.a
+        w, cadeia, ativos, _ = self.backend()
+        d = self.identidade.nome + "\\candidato-8"
+        w.criar_diretorio_exclusivo = Mock(side_effect=a.trava.ErroTravaAtualizacao("criacao_diretorio"))
+        with self.assertRaisesRegex(a.ErroAssinaturaAtualizacao, "^caminho_snapshot$"):
+            with a._destino_protegido(cadeia, self.identidade, d + "\\outra"):
+                self.fail("nao pode criar fora do filho esperado")
+        w.criar_diretorio_exclusivo.assert_not_called()
+        with self.assertRaisesRegex(a.trava.ErroTravaAtualizacao, "^criacao_diretorio$"):
+            with a._destino_protegido(cadeia, self.identidade, d):
+                self.fail("nao pode reutilizar")
+        self.assertFalse(ativos)
 
     def test_mesmo_handle_e_releitura(self):
         w, cadeia, ativos, f = self.backend()
@@ -2626,13 +2683,32 @@ class AuthenticodeSnapshotWindowsTest(unittest.TestCase):
                 self.a._WinTrust().consultar(self.win.nome(h), h)
         self.assertEqual(self.arquivo.read_bytes(), b"fixture" * 10000)
 
-    def test_acl_filho_herdada_privada_sem_alterar_padrao(self):
-        filho = self.pasta / "candidato-8"
-        filho.mkdir()
-        with self.win.abrir(filho, diretorio=True, estabilizar=True) as h:
-            with self.assertRaises(self.a.trava.ErroTravaAtualizacao):
-                self.win.validar_acl(h, self.sid, diretorio=True)
-            self.win.validar_acl(h, self.sid, diretorio=True, filho_privado=True)
+    def test_provisionamento_explicito_e_acl_sem_relaxamento(self):
+        a, w = self.a, self.win
+        herdado = self.pasta / "herdado"
+        herdado.mkdir()
+        with w.abrir(herdado, diretorio=True, estabilizar=True) as h:
+            with self.assertRaises(a.trava.ErroTravaAtualizacao):
+                w.validar_acl(h, self.sid, diretorio=True)
+        with w.abrir(self.pasta, diretorio=True, estabilizar=True) as pai:
+            nome = w.nome(pai)
+            v, i = w.identidade(pai, diretorio=True)
+            lock, banco = self.pasta / "atualizacao.lock", self.pasta / "estado-atualizacao.sqlite3"
+            lock.touch(exist_ok=False)
+            banco.touch(exist_ok=False)
+            with w.abrir(lock, diretorio=False) as l, w.abrir(banco, diretorio=False) as b:
+                il, ib = w.identidade(l, diretorio=False)[1], w.identidade(b, diretorio=False)[1]
+                identidade = a.IdentidadeArmazenamento(nome, self.sid, v, i, il, ib)
+                cadeia = w, nome, self.sid, v, i, il
+                destino = nome + "\\candidato-8"
+                with a._destino_protegido(cadeia, identidade, destino):
+                    Path(destino, "alvo.bin").write_bytes(b"fixture")
+                with w.abrir(destino, diretorio=True, estabilizar=True) as h:
+                    w.validar_acl(h, self.sid, diretorio=True)
+                with self.assertRaisesRegex(a.trava.ErroTravaAtualizacao, "^criacao_diretorio$"):
+                    with a._destino_protegido(cadeia, identidade, destino):
+                        self.fail("nao pode reutilizar")
+                self.assertEqual(Path(destino, "alvo.bin").read_bytes(), b"fixture")
 
 
 if __name__ == "__main__":

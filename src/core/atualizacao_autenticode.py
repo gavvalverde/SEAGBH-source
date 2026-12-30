@@ -2,13 +2,17 @@
 from ctypes import (Structure, POINTER, c_uint32 as D, c_int32 as B,
                     c_void_p as P, c_char_p, c_wchar_p, c_uint16, c_ubyte,
                     sizeof, byref, pointer, string_at)
+from contextlib import contextmanager
+from pathlib import PureWindowsPath
+import re
 from dataclasses import dataclass
 from hashlib import sha256
 from uuid import UUID
 
 from . import atualizacao_trava as trava
 from .atualizacao_autenticidade import (AlvoCandidato, CandidatoBaixadoTUF,
-    EscopoAtualizacao, PisoAtualizacao, avaliar_contrato, _digest, _inteiro)
+    EscopoAtualizacao, PisoAtualizacao, avaliar_contrato, _digest, _inteiro,
+    _adquirir_tuf, _transporte_https, PoliticaDistribuicaoTUF)
 from .atualizacao_armazenamento import IdentidadeArmazenamento
 
 
@@ -219,29 +223,79 @@ def _contexto(pasta, baixado, identidade, piso, caminho, politica, sha256_cache_
                         arquitetura=e.arquitetura, sequencia=a.sequencia)) != a:
         raise ErroAssinaturaAtualizacao("contexto_snapshot")
     parte = "candidato-" + str(a.sequencia)
-    esperado = str(trava._caminho(pasta) / parte / "alvo.bin")
+    trava._caminho(pasta)  # a cadeia resolve o caminho DOS para a identidade inscrita
+    esperado = identidade.nome + "\\" + parte + "\\alvo.bin"
     if type(baixado.arquivo) is not str or baixado.arquivo != esperado:
         raise ErroAssinaturaAtualizacao("caminho_snapshot")
     return parte
 
 
-def _verificar(cadeia, baixado, identidade, politica, parte, consultar):
-    win, nome, sid, volume, id_dir, id_lock = cadeia
+def _conferir_cadeia(cadeia, identidade):
     if cadeia[1:] != (identidade.nome, identidade.sid, identidade.volume,
                       identidade.diretorio, identidade.trava):
         raise ErroAssinaturaAtualizacao("identidade_snapshot")
+
+
+def _conferir_objeto(win, obj, nome, sid, volume, *, diretorio):
+    v, i = win.identidade(obj, diretorio=diretorio, vazio=False)
+    if v != volume or win.nome(obj) != nome or not _inteiro(i, 1, 2**64-1):
+        raise ErroAssinaturaAtualizacao("identidade_snapshot")
+    win.validar_acl(obj, sid, diretorio=diretorio)
+    return i
+
+
+@contextmanager
+def _destino_protegido(cadeia, identidade, destino):
+    _conferir_cadeia(cadeia, identidade)
+    win, nome, sid, volume, id_dir, id_lock = cadeia
+    p = PureWindowsPath(destino)
+    if (str(p.parent) != nome or str(p) != str(destino)
+            or re.fullmatch(r"candidato-[1-9][0-9]{0,18}", p.name) is None):
+        raise ErroAssinaturaAtualizacao("caminho_snapshot")
+    n = str(p)
+    win.criar_diretorio_exclusivo(n, sid)
+    with win.abrir(n, diretorio=True, estabilizar=True) as d:
+        i = _conferir_objeto(win, d, n, sid, volume, diretorio=True)
+        if i in (id_dir, id_lock, identidade.diario):
+            raise ErroAssinaturaAtualizacao("identidade_snapshot")
+        yield  # download TUF no nome GUID, sob a mesma cadeia e diretorio retido
+        f = n + "\\alvo.bin"
+        with win.abrir(f, diretorio=False, somente_leitura=True) as h:
+            j = _conferir_objeto(win, h, f, sid, volume, diretorio=False)
+            if (j in (id_dir, id_lock, identidade.diario, i)
+                    or i != _conferir_objeto(win, d, n, sid, volume, diretorio=True)):
+                raise ErroAssinaturaAtualizacao("identidade_snapshot")
+
+
+def adquirir_tuf_protegido(pasta, *, identidade_esperada, politica, raiz_inicial,
+                          escopo, piso, caminho, sha256_cache_esperado, confirmar_cache):
+    """Aquisicao experimental NTFS sob trava, com diretorio candidato explicito.
+
+    Cache/temporarios ainda dependem de workspace privado e autoridade externa;
+    nao autentica identidade inscrita, nao instala e nao permite fallback.
+    """
+    if (type(identidade_esperada) is not IdentidadeArmazenamento
+            or type(politica) is not PoliticaDistribuicaoTUF
+            or type(escopo) is not EscopoAtualizacao or escopo.plataforma != "windows"):
+        raise ErroAssinaturaAtualizacao("contexto_snapshot")
+    with trava._cadeia(pasta) as cadeia:
+        _conferir_cadeia(cadeia, identidade_esperada)
+        nome = cadeia[1]
+        return _adquirir_tuf(nome, politica=politica, raiz_inicial=raiz_inicial,
+                            escopo=escopo, piso=piso, caminho=caminho,
+                            sha256_cache_esperado=sha256_cache_esperado,
+                            confirmar_cache=confirmar_cache,
+                            transporte=_transporte_https(politica, nome),
+                            preparar_destino=lambda d: _destino_protegido(cadeia, identidade_esperada, d))
+
+
+def _verificar(cadeia, baixado, identidade, politica, parte, consultar):
+    win, nome, sid, volume, id_dir, id_lock = cadeia
+    _conferir_cadeia(cadeia, identidade)
     diretorio = nome + "\\" + parte
     arquivo = diretorio + "\\alvo.bin"
     def conferir(obj, n, diretorio):
-        v, i = win.identidade(obj, diretorio=diretorio, vazio=False)
-        if v != volume or win.nome(obj) != n or not _inteiro(i, 1, 2**64-1):
-            raise ErroAssinaturaAtualizacao("identidade_snapshot")
-        # Filho criado pelo TUF pode herdar DACL privada do pai protegido.
-        if diretorio:
-            win.validar_acl(obj, sid, diretorio=True, filho_privado=True)
-        else:
-            win.validar_acl(obj, sid, diretorio=False)
-        return i
+        return _conferir_objeto(win, obj, n, sid, volume, diretorio=diretorio)
 
     with win.abrir(diretorio, diretorio=True, estabilizar=True) as d:
         id_snapshot = conferir(d, diretorio, True)

@@ -315,8 +315,17 @@ def _politica_raiz_tuf(raiz):
         usadas.update(ids)
 
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def _destino_novo(destino):
+    destino.mkdir(mode=0o700)  # somente laboratorio; nunca reutiliza existente
+    yield
+
+
 def _adquirir_tuf(pasta, *, politica, raiz_inicial, escopo, piso, caminho,
-                  sha256_cache_esperado, confirmar_cache, transporte):
+                  sha256_cache_esperado, confirmar_cache, transporte, preparar_destino=_destino_novo):
     from hashlib import sha256
     from pathlib import Path
     import stat
@@ -326,6 +335,7 @@ def _adquirir_tuf(pasta, *, politica, raiz_inicial, escopo, piso, caminho,
             or not 0 < len(raiz_inicial) <= 512000 or sha256(raiz_inicial).hexdigest() != politica.sha256_raiz
             or type(escopo) is not EscopoAtualizacao or type(piso) is not PisoAtualizacao
             or piso.escopo != escopo or not _caminho_alvo(caminho) or not callable(confirmar_cache)
+            or not callable(preparar_destino)
             or (sha256_cache_esperado is not None and not _digest(sha256_cache_esperado))):
         raise ErroContratoAtualizacao("contexto_tuf")
     pasta = Path(pasta)
@@ -364,19 +374,19 @@ def _adquirir_tuf(pasta, *, politica, raiz_inicial, escopo, piso, caminho,
                                  caminho=alvo.path, comprimento=alvo.length,
                                  sha256=alvo.hashes.get("sha256"), custom=alvo.custom)
     destino = pasta / ("candidato-" + str(candidato.sequencia))
-    destino.mkdir(mode=0o700)  # pasta nova, nome local fixo, nunca caminho remoto
-    arquivo = destino / "alvo.bin"
-    cliente.download_target(alvo, filepath=str(arquivo))
-    # O cliente TUF verificou o download; revalidar os bytes efetivamente gravados.
-    s = arquivo.lstat()
-    if (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1
-            or getattr(s, "st_file_attributes", 0) & 0x400 or s.st_size != candidato.comprimento):
-        raise ErroContratoAtualizacao("objeto_alvo_tuf")
-    with arquivo.open("rb") as f:
-        alvo.verify_length_and_hashes(f)
-    if _recibo_cache_tuf(cache, raiz.version, politica, escopo, caminho) != novo:
-        raise ErroContratoAtualizacao("recibo_cache_tuf")
-    return CandidatoBaixadoTUF(candidato, str(arquivo), novo)
+    with preparar_destino(destino):
+        arquivo = destino / "alvo.bin"
+        cliente.download_target(alvo, filepath=str(arquivo))
+        # O cliente TUF verificou o download; revalidar os bytes efetivamente gravados.
+        s = arquivo.lstat()
+        if (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1
+                or getattr(s, "st_file_attributes", 0) & 0x400 or s.st_size != candidato.comprimento):
+            raise ErroContratoAtualizacao("objeto_alvo_tuf")
+        with arquivo.open("rb") as f:
+            alvo.verify_length_and_hashes(f)
+        if _recibo_cache_tuf(cache, raiz.version, politica, escopo, caminho) != novo:
+            raise ErroContratoAtualizacao("recibo_cache_tuf")
+        return CandidatoBaixadoTUF(candidato, str(arquivo), novo)
 
 
 def adquirir_tuf(pasta, *, politica, raiz_inicial, escopo, piso, caminho,

@@ -42,9 +42,9 @@ def _validar_objeto(tipo, atributos, links, tamanho, *, diretorio, vazio=True):
         raise ErroTravaAtualizacao("objeto")
 
 
-def _validar_descritor(dono, protegido, aces, sid, *, diretorio, filho_privado=False):
+def _validar_descritor(dono, protegido, aces, sid, *, diretorio):
     confiaveis = {sid, _SISTEMA, _ADMINISTRADORES}
-    if dono not in ({sid} if diretorio else confiaveis) or (diretorio and not protegido and not filho_privado):
+    if dono not in ({sid} if diretorio else confiaveis) or (diretorio and not protegido):
         raise ErroTravaAtualizacao("acl")
     permissao = False
     for tipo, flags, mascara, beneficiario in aces:
@@ -277,11 +277,7 @@ class _Windows:
             raise ErroTravaAtualizacao("nome_final")
         return buffer.value
 
-    def validar_acl(self, h, sid, *, diretorio, ancestral=False, filho_privado=False):
-        # Somente filho sob pai privado protegido e retido; todos os ACEs
-        # continuam restritos. Nao usar para raiz da area privada.
-        if filho_privado and (not diretorio or ancestral):
-            raise ErroTravaAtualizacao("acl")
+    def validar_acl(self, h, sid, *, diretorio, ancestral=False):
         from ctypes import POINTER, addressof, byref, c_void_p, cast
         from ctypes.wintypes import DWORD, WORD
         a = self._acl
@@ -309,7 +305,7 @@ class _Windows:
                 _validar_ancestral(a._sid_texto(dono), aces, sid)
             else:
                 _validar_descritor(a._sid_texto(dono), bool(controle.value & 0x1000),
-                                   aces, sid, diretorio=diretorio, filho_privado=filho_privado)
+                                   aces, sid, diretorio=diretorio)
         finally:
             if descritor:
                 a._liberar(descritor)
