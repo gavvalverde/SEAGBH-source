@@ -55,6 +55,12 @@ O workflow `.github/workflows/homologacao-k70-u1-ci.yml` executa a suíte em Win
 
 As regressões cobrem as duas identidades válidas, substituições cruzadas, identidade desconhecida, adulterações, ausência do spec e referência externa inválida. A invocação é simulada com `subprocess.run` interceptado. Os testes Windows usam arquivos temporários e handles reais para verificar a revalidação, a recusa de escritores concorrentes e a liberação após falha. A inspeção por AST verifica a passagem dos argumentos no spec.
 
+### Regressão de inventário no provisionamento U2C3B3
+
+No PR #158, o commit `5473ed4bda1ab3bd2753e1f1b17936a7c98aef34` alterou o helper compartilhado `src/core/_acl_historico_windows.py`. A execução H2A [52799057479](https://github.com/gavvalverde/EQUIPALVO-source/actions/runs/52799057479) recusou corretamente o conteúdo fora do inventário (28 testes coletados, 20 erros); H2B depende de H2A. O commit corretivo `c3753d68e3f9bcaff38d986a416d54e111545a89` restaurou o helper integralmente à base `b004f9eb82a73e7fb7d83a840d14aa501890030a` e isolou a criação exclusiva no módulo experimental `atualizacao_trava.py`, fora dos insumos congelados. Nenhum pin, spec, preparador, teste de homologação ou workflow foi alterado. A regressão SQLite/Qt [52801677556](https://github.com/gavvalverde/EQUIPALVO-source/actions/runs/52801677556) confirmou 288 testes aprovados no Windows (2 skips) e 265 no Linux (25 skips), incluindo os três novos ensaios nativos Windows.
+
+Como o diff corrigido deixou de atingir os caminhos monitorados por H2A/H2B, registrar esta regressão na documentação também solicita nova execução pelo gatilho já existente. A confirmação de H2A/H2B deve ser obtida no HEAD final do PR, inclusive a inspeção dos inventários de build; este registro não declara aprovação antecipada. Não reexecutar o SHA rejeitado como evidência da correção nem atualizar hashes para acomodar mudanças não aprovadas. H3 e qualquer execução dos binários permanecem separadas.
+
 ## Dependências e build futuro
 
 O lock destina-se a CPython 3.12, Windows AMD64. Ele fixa **PyInstaller**, **pyinstaller-hooks-contrib**, **altgraph**, **packaging**, **pefile**, **pywin32-ctypes** e **setuptools**, com um SHA-256 de wheel oficial para cada pacote. Os hashes e as dependências condicionais de Windows foram conferidos pelos metadados públicos do PyPI. A venv de desenvolvimento é suficiente para rodar a suíte estática e não precisa de PyInstaller.

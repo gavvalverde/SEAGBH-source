@@ -1992,5 +1992,243 @@ class EvidenciaRecuperacaoTest(unittest.TestCase):
             self.r.MarcoRecuperadoVinculado("x" * 64, self.marco)
 
 
+class ProvisionamentoDiarioTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_provisionamento as p
+        from core import atualizacao_autenticidade as c
+        from core import atualizacao_transacao as t
+        self.p, self.t = p, p.trava
+        self.sid = "S-1-5-21-1-2-3-1001"
+        self.pai = "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\pai"
+        self.nome = self.pai + "\\nova"
+        self.lock = self.nome + "\\atualizacao.lock"
+        self.banco = self.nome + "\\estado-atualizacao.sqlite3"
+        escopo = c.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64")
+        self.estado = t.EstadoTransacao(c.PisoAtualizacao(escopo, 7), "equipalvo.exe",
+                                       t.IdentidadeBytes(10, "a" * 64))
+        self.marco = p.MarcoDiario(0, self.estado.piso, self.estado.caminho, "b" * 64)
+
+    def backend(self, falha=None):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        eventos, ativos, criados = [], {self.pai}, set()
+        ids = {self.nome: 11, self.lock: 12, self.banco: 13}
+
+        def criar_diretorio(nome, sid):
+            self.assertIn(self.pai, ativos)
+            self.assertEqual((nome, sid), (self.nome, self.sid))
+            if nome in criados:
+                raise self.t.ErroTravaAtualizacao("criacao_diretorio")
+            criados.add(nome)
+            eventos.append("diretorio")
+
+        @contextmanager
+        def abrir(nome, *, diretorio, estabilizar=False, criar=False):
+            if criar:
+                self.assertIn(self.nome, ativos)
+                self.assertFalse(diretorio)
+                self.assertEqual(estabilizar, nome == self.banco)
+                self.assertNotIn(nome, criados)
+                criados.add(nome)
+                eventos.append("cria_banco" if nome == self.banco else "cria_lock")
+            self.assertIn(nome, criados)
+            ativos.add(nome)
+            try:
+                yield nome
+            finally:
+                ativos.remove(nome)
+
+        def identidade(h, *, diretorio, vazio=True):
+            self.assertIn(h, ativos)
+            self.assertEqual(diretorio, h == self.nome)
+            if h == self.banco and falha == "troca" and "bootstrap" in eventos:
+                return 7, 99
+            if h == self.banco and falha == "volume":
+                return 8, ids[h]
+            if h == self.banco and "bootstrap" not in eventos:
+                self.assertTrue(vazio)
+            return 7, ids[h]
+
+        def acl(h, sid, *, diretorio):
+            self.assertEqual(sid, self.sid)
+            if falha == "acl" and h == self.banco:
+                raise self.t.ErroTravaAtualizacao("acl")
+
+        def ausente(nome):
+            return not (falha == "journal" and nome.endswith("-journal") and "bootstrap" in eventos)
+
+        def inicializar(estado):
+            self.assertEqual(estado, self.estado)
+            self.assertEqual(ativos, {self.pai, self.nome, self.lock, self.banco})
+            eventos.append("bootstrap")
+            if falha == "bootstrap":
+                raise RuntimeError("interrompido")
+            return self.p.LeituraDiario(0, estado)
+
+        diario = Mock()
+        diario._inicializar_criado.side_effect = inicializar
+        diario.ler.return_value = self.p.LeituraDiario(0, self.estado)
+        diario.marco.return_value = self.marco
+        win = SimpleNamespace(criar_diretorio_exclusivo=criar_diretorio, abrir=abrir,
+                              identidade=identidade, nome=lambda h: h, validar_acl=acl, ausente=ausente)
+        return win, diario, eventos, ativos, criados
+
+    def executar(self, win, diario):
+        from contextlib import ExitStack
+        with ExitStack() as pilha, patch.object(self.p, "_DiarioGUID", return_value=diario):
+            return self.p._provisionar(win, pilha, self.pai, self.sid, 7, "nova", self.estado)
+
+    def test_bootstrap_sob_handles_e_releitura(self):
+        win, diario, eventos, ativos, criados = self.backend()
+        r = self.executar(win, diario)
+        self.assertEqual((r.identidade.nome, r.identidade.diario, r.marco),
+                         (self.nome, 13, self.marco))
+        self.assertEqual(eventos, ["diretorio", "cria_lock", "cria_banco", "bootstrap"])
+        diario.ler.assert_called_once_with()
+        diario.marco.assert_called_once_with()
+        self.assertEqual(ativos, {self.pai})
+        self.assertEqual(criados, {self.nome, self.lock, self.banco})
+
+    def test_diretorio_existente_nao_reutilizado(self):
+        win, diario, eventos, ativos, criados = self.backend()
+        criados.add(self.nome)
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^criacao_diretorio$"):
+            self.executar(win, diario)
+        self.assertEqual(eventos, [])
+        self.assertEqual(criados, {self.nome})
+        diario._inicializar_criado.assert_not_called()
+
+    def test_acl_ou_volume_divergente_antes_sqlite(self):
+        for falha, erro in (("acl", "acl"), ("volume", "identidade_provisionamento")):
+            win, diario, eventos, ativos, criados = self.backend(falha)
+            with self.subTest(falha=falha), self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^" + erro + "$"):
+                self.executar(win, diario)
+            self.assertNotIn("bootstrap", eventos)
+            self.assertEqual(ativos, {self.pai})
+            self.assertEqual(criados, {self.nome, self.lock, self.banco})
+
+    def test_falha_preserva_residuos_e_recusa_nova_tentativa(self):
+        for falha, erro in (("bootstrap", "interrompido"), ("troca", "identidade_provisionamento"),
+                            ("journal", "auxiliar_existente")):
+            win, diario, eventos, ativos, criados = self.backend(falha)
+            with self.subTest(falha=falha), self.assertRaisesRegex(RuntimeError, "^" + erro + "$"):
+                self.executar(win, diario)
+            self.assertEqual(ativos, {self.pai})
+            self.assertEqual(criados, {self.nome, self.lock, self.banco})
+            diario.ler.assert_not_called()
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^criacao_diretorio$"):
+                self.executar(win, diario)
+            diario._inicializar_criado.assert_called_once_with(self.estado)
+
+    def test_releitura_ou_marco_divergente_nao_retorna_identidade(self):
+        from dataclasses import replace
+        for campo in ("leitura", "marco"):
+            win, diario, eventos, ativos, criados = self.backend()
+            if campo == "leitura":
+                diario.ler.return_value = self.p.LeituraDiario(1, self.estado)
+            else:
+                diario.marco.return_value = replace(self.marco, revisao=1)
+            with self.subTest(campo=campo), self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^bootstrap_divergente$"):
+                self.executar(win, diario)
+            self.assertEqual(ativos, {self.pai})
+
+    def test_api_recusa_estado_invalido_e_plataforma(self):
+        with patch.object(self.p, "_pais") as pais:
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^bootstrap$"):
+                self.p.provisionar(None, None)
+            if os.name != "nt":
+                with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^plataforma$"):
+                    self.p.provisionar(None, self.estado)
+            pais.assert_not_called()
+
+    def test_api_encadeia_pais_retidos(self):
+        from contextlib import ExitStack, contextmanager
+        win, diario, eventos, ativos, criados = self.backend()
+        ordem = []
+
+        @contextmanager
+        def pais(caminho):
+            self.assertEqual(caminho.name, "nova")
+            ordem.append("abre")
+            with ExitStack() as pilha:
+                yield win, pilha, self.pai, self.sid, 7
+            ordem.append("fecha")
+
+        with patch.object(self.p, "os", type("Plataforma", (), {"name": "nt"})), \
+                patch.object(self.p, "_pais", pais), patch.object(self.p, "_DiarioGUID", return_value=diario):
+            self.assertEqual(self.p.provisionar("C:\\pai\\nova", self.estado).marco, self.marco)
+        self.assertEqual(ordem, ["abre", "fecha"])
+        self.assertEqual(ativos, {self.pai})
+
+
+@unittest.skipUnless(os.name == "nt", "Provisionamento por handles exclusivo do Windows")
+class ProvisionamentoDiarioWindowsTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_provisionamento as p
+        from core import atualizacao_armazenamento as a
+        from core import atualizacao_trava as t
+        from core import _acl_historico_windows as acl
+        from core import atualizacao_autenticidade as c
+        from core import atualizacao_transacao as m
+        self.p, self.a, self.t = p, a, t
+        self.win = t._Windows()
+        self.sid = acl.operador()
+        self.pai = Path(self.enterContext(tempfile.TemporaryDirectory())) / "pai"
+        acl.criar_privado(self.pai, self.sid)
+        self.pasta = self.pai / "nova"
+        escopo = c.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64")
+        self.estado = m.EstadoTransacao(c.PisoAtualizacao(escopo, 7), "equipalvo.exe",
+                                       m.IdentidadeBytes(10, "a" * 64))
+
+    def executar(self):
+        from contextlib import ExitStack
+        with ExitStack() as pilha:
+            h = pilha.enter_context(self.win.abrir(self.pai, diretorio=True, estabilizar=True))
+            v, _ = self.win.identidade(h, diretorio=True)
+            self.win.validar_acl(h, self.sid, diretorio=True, ancestral=True)
+            return self.p._provisionar(self.win, pilha, self.win.nome(h), self.sid, v, "nova", self.estado)
+
+    def test_bootstrap_real_guid_e_identidade_reaberta(self):
+        from contextlib import ExitStack
+        r = self.executar()
+        self.assertEqual((r.marco.revisao, r.marco.piso), (0, self.estado.piso))
+        self.assertEqual({p.name for p in self.pasta.iterdir()},
+                         {"atualizacao.lock", "estado-atualizacao.sqlite3"})
+        with ExitStack() as pilha:
+            h = pilha.enter_context(self.win.abrir(self.pasta, diretorio=True, estabilizar=True))
+            v, ident = self.win.identidade(h, diretorio=True)
+            self.win.validar_acl(h, self.sid, diretorio=True)
+            nome = self.win.nome(h)
+            l = pilha.enter_context(self.win.abrir(nome + "\\atualizacao.lock", diretorio=False))
+            vl, il = self.win.identidade(l, diretorio=False)
+            self.assertEqual(v, vl)
+            self.win.validar_acl(l, self.sid, diretorio=False)
+            cadeia = self.win, nome, self.sid, v, ident, il
+            with self.a._sessao_objetos(cadeia, r.identidade, self.estado.piso.escopo, self.estado.caminho) as s:
+                self.assertEqual(s.ler(), self.p.LeituraDiario(0, self.estado))
+                self.assertEqual(s.marco(), r.marco)
+
+    def test_diretorio_existente_preservado(self):
+        self.pasta.mkdir()
+        sentinela = self.pasta / "sentinela"
+        sentinela.write_bytes(b"fixture")
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^criacao_diretorio$"):
+            self.executar()
+        self.assertEqual(list(self.pasta.iterdir()), [sentinela])
+        self.assertEqual(sentinela.read_bytes(), b"fixture")
+
+    def test_interrupcao_antes_sqlite_preserva_banco_vazio_e_trava(self):
+        with patch.object(self.p._DiarioGUID, "_inicializar_criado", side_effect=RuntimeError("fixture")):
+            with self.assertRaisesRegex(RuntimeError, "^fixture$"):
+                self.executar()
+        lock = self.pasta / "atualizacao.lock"
+        banco = self.pasta / "estado-atualizacao.sqlite3"
+        self.assertEqual(lock.read_bytes(), b"")
+        self.assertEqual(banco.read_bytes(), b"")
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^criacao_diretorio$"):
+            self.executar()
+        self.assertEqual(banco.read_bytes(), b"")
+
+
 if __name__ == "__main__":
     unittest.main()

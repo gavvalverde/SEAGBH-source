@@ -144,6 +144,10 @@ class DiarioAtualizacao:
             os.close(fd)
         except OSError:
             raise ErroDiarioAtualizacao("criacao_exclusiva") from None
+        return self._inicializar_criado(estado)
+
+    def _inicializar_criado(self, estado):
+        """Somente apos criacao exclusiva do arquivo vazio pelo chamador interno."""
         # Falha de inicialização conserva o arquivo: não apagar nem recriar
         # automaticamente. Um procedimento de recuperação deve decidir o destino.
         with self._transacao(escrita=True) as db:
