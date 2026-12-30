@@ -284,5 +284,86 @@ class InicioWorkerTest(unittest.TestCase):
                     self.assertFalse((area / "resultado.json").exists())
 
 
+class AutenticidadeContratoTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_autenticidade as contrato
+        self.c = contrato
+        self.escopo = contrato.EscopoAtualizacao("equipalvo", "estavel", "windows", "amd64")
+        self.piso = contrato.PisoAtualizacao(self.escopo, 7)
+        self.custom = dict(produto="equipalvo", canal="estavel", plataforma="windows",
+                           arquitetura="amd64", sequencia=8)
+        self.alvo = "estavel/windows/amd64/equipalvo.exe"
+        self.digest = sha256(b"fixture inerte").hexdigest()
+
+    def avaliar(self, **alteracoes):
+        dados = dict(escopo=self.escopo, caminho_esperado=self.alvo, piso=self.piso,
+                     caminho=self.alvo, comprimento=14, sha256=self.digest, custom=self.custom)
+        dados.update(alteracoes)
+        return self.c.avaliar_contrato(**dados)
+
+    def recusar(self, codigo, **alteracoes):
+        with self.assertRaises(self.c.ErroContratoAtualizacao) as erro:
+            self.avaliar(**alteracoes)
+        self.assertEqual(str(erro.exception), codigo)
+
+    def test_contrato_compativel_nao_avanca_estado(self):
+        alvo = self.avaliar()
+        self.assertEqual(alvo, self.c.AlvoCandidato(self.escopo, self.alvo, 8, 14, self.digest))
+        self.assertEqual(self.piso.sequencia, 7)
+        self.custom["sequencia"] = 9
+        self.assertEqual(alvo.sequencia, 8)
+
+    def test_replay_downgrade_e_limites(self):
+        for n in (1, 6, 7):
+            with self.subTest(n=n):
+                self.recusar("replay_ou_downgrade", custom=dict(self.custom, sequencia=n))
+        for n in (0, -1, True, 8.0, "8", None, 2**63):
+            with self.subTest(n=n):
+                self.recusar("sequencia", custom=dict(self.custom, sequencia=n))
+        self.assertEqual(self.avaliar(custom=dict(self.custom, sequencia=2**63-1)).sequencia,
+                         2**63-1)
+        self.assertEqual(self.avaliar(piso=self.c.PisoAtualizacao(self.escopo, 0)).sequencia, 8)
+
+    def test_isolamento_entre_produtos_canais_e_plataformas(self):
+        for campo in ("produto", "canal", "plataforma", "arquitetura"):
+            for valor in ("outro", True, None):
+                with self.subTest(campo=campo, valor=valor):
+                    self.recusar("escopo", custom=dict(self.custom, **{campo: valor}))
+        outro = self.c.EscopoAtualizacao("equipalvo", "beta", "windows", "amd64")
+        self.recusar("estado_local", piso=self.c.PisoAtualizacao(outro, 0))
+        self.recusar("estado_local", piso=None)
+
+    def test_alvo_logico_exato_sem_alias_ou_travessia(self):
+        for caminho in (self.alvo.upper(), "../equipalvo.exe", "/" + self.alvo,
+                        "estavel//equipalvo.exe", "C:/equipalvo.exe", "a\\b.exe",
+                        "a/%2e%2e/b.exe", "a/b.exe.", None):
+            with self.subTest(caminho=caminho):
+                self.recusar("alvo", caminho=caminho)
+        self.recusar("escopo_local", caminho_esperado="../equipalvo.exe")
+
+    def test_comprimento_e_digest_estritos(self):
+        for n in (0, -1, True, 14.0, "14", None, 1024**3+1):
+            with self.subTest(n=n):
+                self.recusar("integridade", comprimento=n)
+        self.assertEqual(self.avaliar(comprimento=1024**3).comprimento, 1024**3)
+        for digest in (None, True, "", "g"*64, "a"*63, "a"*65, self.digest.upper()):
+            with self.subTest(digest=digest):
+                self.recusar("integridade", sha256=digest)
+
+    def test_custom_ausente_extra_e_formato_errado(self):
+        for custom in (None, [], {}, dict(self.custom, url="https://example.invalid/"),
+                       {k: v for k, v in self.custom.items() if k != "sequencia"}):
+            with self.subTest(custom=custom):
+                self.recusar("metadados", custom=custom)
+
+    def test_estado_local_invalido_nao_tem_fallback(self):
+        for n in (-1, True, "7", 2**63, None):
+            with self.subTest(n=n), self.assertRaises(self.c.ErroContratoAtualizacao):
+                self.c.PisoAtualizacao(self.escopo, n)
+        for canal in ("", "ESTAVEL", "a/b", None):
+            with self.subTest(canal=canal), self.assertRaises(self.c.ErroContratoAtualizacao):
+                self.c.EscopoAtualizacao("equipalvo", canal, "windows", "amd64")
+
+
 if __name__ == "__main__":
     unittest.main()
