@@ -1,5 +1,5 @@
 """K70-U2C3B1: trava experimental por handle NTFS; não instala ou provisiona."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import PureWindowsPath
 import re
@@ -8,6 +8,10 @@ _NOME = "atualizacao.lock"
 _SISTEMA = "S-1-5-18"
 _ADMINISTRADORES = "S-1-5-32-544"
 _TOTAL = 0x1F01FF
+_TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+# Leitura, travessia e criação de filhos. Nunca controle do próprio diretório
+# ou remoção de filhos. Não descontar DENY de concessões potencialmente amplas.
+_DIREITOS_ANCESTRAL = 0x80000000 | 0x20000000 | 0x1200AF
 
 
 class ErroTravaAtualizacao(RuntimeError):
@@ -54,12 +58,30 @@ def _validar_descritor(dono, protegido, aces, sid, *, diretorio):
         raise ErroTravaAtualizacao("acl")
 
 
+def _validar_ancestral(dono, aces, sid):
+    confiaveis = {sid, _SISTEMA, _ADMINISTRADORES, _TRUSTED_INSTALLER}
+    if dono not in confiaveis or not aces:
+        raise ErroTravaAtualizacao("acl_ancestral")
+    for tipo, flags, mascara, beneficiario in aces:
+        if tipo not in (0, 1):
+            raise ErroTravaAtualizacao("acl_ancestral")
+        if (tipo == 0 and not flags & 0x08 and beneficiario not in confiaveis
+                and mascara & ~_DIREITOS_ANCESTRAL):
+            raise ErroTravaAtualizacao("acl_ancestral")
+
+
+def _raiz_guid(nome):
+    if not re.fullmatch(r"\\\\\?\\Volume\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}\\", nome, re.I | re.ASCII):
+        raise ErroTravaAtualizacao("raiz_volume")
+    return nome
+
+
 class _Windows:
     """APIs nativas carregadas apenas no Windows; helpers ACL já existentes."""
 
     def __init__(self):
         from ctypes import POINTER, Structure, WinDLL, c_void_p
-        from ctypes.wintypes import BOOL, DWORD, FILETIME, HANDLE, LPCWSTR, WORD
+        from ctypes.wintypes import BOOL, DWORD, FILETIME, HANDLE, LPCWSTR, LPWSTR, WORD
         from . import _acl_historico_windows as acl
 
         class Info(Structure):
@@ -77,16 +99,20 @@ class _Windows:
         self._fechar = api(kernel, "CloseHandle", BOOL, HANDLE)
         self._info = api(kernel, "GetFileInformationByHandle", BOOL, HANDLE, POINTER(Info))
         self._tipo = api(kernel, "GetFileType", DWORD, HANDLE)
+        self._nome = api(kernel, "GetFinalPathNameByHandleW", DWORD, HANDLE,
+                         LPWSTR, DWORD, DWORD)
         ptr = POINTER(c_void_p)
         self._seguranca = api(advapi, "GetSecurityInfo", DWORD, HANDLE, DWORD, DWORD,
                               ptr, ptr, ptr, ptr, ptr)
 
     @contextmanager
-    def abrir(self, caminho, *, diretorio):
+    def abrir(self, caminho, *, diretorio, estabilizar=False):
         from ctypes import c_void_p, get_last_error
         # READ_CONTROL + FILE_READ_ATTRIBUTES; trava com GENERIC_READ para
         # garantir conflito de compartilhamento com outro participante.
         acesso = 0x20080 if diretorio else 0x80020000
+        if diretorio and estabilizar:
+            acesso |= 1  # FILE_LIST_DIRECTORY, participa das regras de share.
         compartilhamento = 3 if diretorio else 0  # nunca FILE_SHARE_DELETE
         flags = 0x00200000 | (0x02000000 if diretorio else 0)
         h = self._abrir(str(caminho), acesso, compartilhamento, None, 3, flags, None)
@@ -108,7 +134,15 @@ class _Windows:
                         (info.alto << 32) | info.baixo, diretorio=diretorio)
         return info.volume, (info.id_alto << 32) | info.id_baixo
 
-    def validar_acl(self, h, sid, *, diretorio):
+    def nome(self, h):
+        from ctypes import create_unicode_buffer
+        buffer = create_unicode_buffer(32768)
+        n = self._nome(h, buffer, len(buffer), 1)  # VOLUME_NAME_GUID, normalizado
+        if not 0 < n < len(buffer):
+            raise ErroTravaAtualizacao("nome_final")
+        return buffer.value
+
+    def validar_acl(self, h, sid, *, diretorio, ancestral=False):
         from ctypes import POINTER, addressof, byref, c_void_p, cast
         from ctypes.wintypes import DWORD, WORD
         a = self._acl
@@ -128,12 +162,15 @@ class _Windows:
                 if not a._get_ace(dacl, i, byref(endereco)):
                     raise ErroTravaAtualizacao("acl")
                 ace = cast(endereco, POINTER(a._Ace)).contents
-                if ace.tipo != 0:
+                if ace.tipo not in ((0, 1) if ancestral else (0,)):
                     raise ErroTravaAtualizacao("acl")
                 aces.append((ace.tipo, ace.flags, ace.mascara,
                              a._sid_texto(addressof(ace) + a._Ace.sid.offset)))
-            _validar_descritor(a._sid_texto(dono), bool(controle.value & 0x1000),
-                               aces, sid, diretorio=diretorio)
+            if ancestral:
+                _validar_ancestral(a._sid_texto(dono), aces, sid)
+            else:
+                _validar_descritor(a._sid_texto(dono), bool(controle.value & 0x1000),
+                                   aces, sid, diretorio=diretorio)
         finally:
             if descritor:
                 a._liberar(descritor)
@@ -165,3 +202,53 @@ def adquirir(pasta):
                 raise ErroTravaAtualizacao("volume")
             win.validar_acl(arquivo, sid, diretorio=False)
             yield
+
+
+def _filhos(win, pilha, nome, volume, partes, sid):
+    """Prefixo já aberto e validado; cada segmento é inspecionado e mantido."""
+    for i, parte in enumerate(partes):
+        nome = nome.rstrip("\\") + "\\" + parte
+        h = pilha.enter_context(win.abrir(nome, diretorio=True, estabilizar=True))
+        if win.identidade(h, diretorio=True)[0] != volume:
+            raise ErroTravaAtualizacao("volume")
+        if win.nome(h) != nome:
+            raise ErroTravaAtualizacao("nome_final")
+        win.validar_acl(h, sid, diretorio=True, ancestral=i < len(partes) - 1)
+    return nome
+
+
+@contextmanager
+def adquirir_cadeia(pasta):
+    """Ensaio de cadeia NTFS e trava; devolve nome GUID, não autorização.
+
+    Diretório e trava existentes, nomes canônicos e ancestrais acessíveis.
+    Não provisiona nem abre diário/cache. SID autorizado e administradores
+    são confiáveis; não substitui abertura relativa a handle ou âncora externa.
+    """
+    if os.name != "nt":
+        raise ErroTravaAtualizacao("plataforma")
+    caminho = _caminho(pasta)
+    win = _Windows()
+    try:
+        win._acl.validar_volume(caminho.anchor)
+        sid = win._acl.operador()
+    except OSError:
+        raise ErroTravaAtualizacao("volume_ou_identidade") from None
+    with ExitStack() as pilha:
+        raiz = pilha.enter_context(win.abrir(caminho.anchor, diretorio=True, estabilizar=True))
+        volume, _ = win.identidade(raiz, diretorio=True)
+        nome = _raiz_guid(win.nome(raiz))
+        try:
+            win._acl.validar_volume(nome)
+        except OSError:
+            raise ErroTravaAtualizacao("volume_ou_identidade") from None
+        win.validar_acl(raiz, sid, diretorio=True, ancestral=True)
+        nome = _filhos(win, pilha, nome, volume, caminho.parts[1:], sid)
+        arquivo = nome + "\\" + _NOME
+        h = pilha.enter_context(win.abrir(arquivo, diretorio=False))
+        if win.identidade(h, diretorio=False)[0] != volume:
+            raise ErroTravaAtualizacao("volume")
+        if win.nome(h) != arquivo:
+            raise ErroTravaAtualizacao("nome_final")
+        win.validar_acl(h, sid, diretorio=False)
+        yield nome

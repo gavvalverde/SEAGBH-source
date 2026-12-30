@@ -1014,5 +1014,169 @@ except ErroTravaAtualizacao as erro:
         self.assertTrue(self.arquivo.is_file())
 
 
+class CadeiaAutenticidadeTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_trava as t
+        self.t = t
+        self.sid = "S-1-5-21-1-2-3-1001"
+        self.guid = "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\"
+
+    def test_ancestral_permite_leitura_e_criacao_sem_controle(self):
+        t = self.t
+        t._validar_ancestral(t._TRUSTED_INSTALLER, [(0, 0, 0x1200AF, "S-1-1-0"),
+                              (0, 8, t._TOTAL, "S-1-1-0"),
+                              (1, 0, 0x40, "S-1-1-0")], self.sid)
+
+    def test_ancestral_recusa_controle_e_dono_nao_confiavel(self):
+        t = self.t
+        for direito in (0x40, 0x100, 0x10, 0x10000, 0x40000, 0x80000,
+                        0x40000000, 0x10000000):
+            with self.subTest(direito=direito), self.assertRaisesRegex(t.ErroTravaAtualizacao, "^acl_ancestral$"):
+                t._validar_ancestral(self.sid, [(0, 0, direito, "S-1-1-0"),
+                                     (1, 0, direito, "S-1-1-0")], self.sid)
+        for dono, aces in (("S-1-1-0", [(0, 0, 1, self.sid)]), (self.sid, []),
+                           (self.sid, [(5, 0, 1, self.sid)])):
+            with self.assertRaisesRegex(t.ErroTravaAtualizacao, "^acl_ancestral$"):
+                t._validar_ancestral(dono, aces, self.sid)
+
+    def test_raiz_guid_recusa_subst_e_nomes_alternativos(self):
+        self.assertEqual(self.t._raiz_guid(self.guid), self.guid)
+        for nome in (self.guid + "pasta", self.guid.rstrip("\\"), "C:\\", "\\\\?\\UNC\\host\\share\\"):
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^raiz_volume$"):
+                self.t._raiz_guid(nome)
+
+    def backend(self, *, divergencia=None):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        t, guid = self.t, self.guid
+        eventos = []
+
+        @contextmanager
+        def abrir(nome, *, diretorio, estabilizar=False):
+            nome = str(nome)
+            eventos.append(("abre", nome, diretorio, estabilizar))
+            try:
+                yield nome
+            finally:
+                eventos.append(("fecha", nome))
+
+        def identidade(h, *, diretorio):
+            return (8 if divergencia == "volume" and h.endswith("pai") else 7, 1)
+
+        def nome(h):
+            if h == "C:\\":
+                return guid
+            if divergencia == "nome" and h.endswith("pai"):
+                return h + "-alias"
+            return h
+
+        def acl(h, sid, *, diretorio, ancestral=False):
+            eventos.append(("acl", h, ancestral))
+            if divergencia == "acl" and h.endswith("pai"):
+                raise t.ErroTravaAtualizacao("acl_ancestral")
+
+        win = SimpleNamespace(abrir=abrir, identidade=identidade, nome=nome, validar_acl=acl,
+                              _acl=SimpleNamespace(validar_volume=lambda _: None, operador=lambda: self.sid))
+        return win, eventos
+
+    def test_cadeia_mantem_handles_ate_final_e_fecha_em_ordem_inversa(self):
+        win, eventos = self.backend()
+        with patch.object(self.t, "os", type("OS", (), {"name": "nt", "fspath": staticmethod(os.fspath)})()), \
+                patch.object(self.t, "_Windows", return_value=win):
+            with self.t.adquirir_cadeia("C:\\pai\\privada") as nome:
+                self.assertEqual(nome, self.guid + "pai\\privada")
+                self.assertFalse(any(e[0] == "fecha" for e in eventos))
+                self.assertEqual([e[2] for e in eventos if e[0] == "acl"], [True, True, False, False])
+                self.assertEqual([e[3] for e in eventos if e[0] == "abre"], [True, True, True, False])
+        abertos = [e[1] for e in eventos if e[0] == "abre"]
+        self.assertEqual([e[1] for e in eventos if e[0] == "fecha"], abertos[::-1])
+
+    def test_divergencia_interrompe_cadeia_e_libera_handles(self):
+        for divergencia, erro in (("volume", "volume"), ("nome", "nome_final"), ("acl", "acl_ancestral")):
+            win, eventos = self.backend(divergencia=divergencia)
+            with patch.object(self.t, "os", type("OS", (), {"name": "nt", "fspath": staticmethod(os.fspath)})()), \
+                    patch.object(self.t, "_Windows", return_value=win):
+                with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^" + erro + "$"):
+                    with self.t.adquirir_cadeia("C:\\pai\\privada"):
+                        self.fail("cadeia divergente")
+            abertos = [e[1] for e in eventos if e[0] == "abre"]
+            self.assertEqual(abertos, ["C:\\", self.guid + "pai"])
+            self.assertEqual([e[1] for e in eventos if e[0] == "fecha"], abertos[::-1])
+
+    @unittest.skipIf(os.name == "nt", "Recusa de plataforma fora do Windows")
+    def test_sem_fallback_fora_do_windows(self):
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^plataforma$"):
+            with self.t.adquirir_cadeia("C:\\pai\\privada"):
+                self.fail("sem fallback")
+
+
+@unittest.skipUnless(os.name == "nt", "Cadeia de handles exclusiva do Windows")
+class CadeiaAutenticidadeWindowsTest(unittest.TestCase):
+    def setUp(self):
+        from core import atualizacao_trava as t
+        from core import _acl_historico_windows as acl
+        self.t, self.acl = t, acl
+        self.sid = acl.operador()
+        self.win = t._Windows()
+        pasta = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.raiz = pasta / "privada"
+        self.pai = self.raiz / "intermediaria"
+        self.fim = self.pai / "estado"
+        for d in (self.raiz, self.pai, self.fim):
+            acl.criar_privado(d, self.sid)
+
+    def filhos(self, pilha, partes):
+        h = pilha.enter_context(self.win.abrir(self.raiz, diretorio=True, estabilizar=True))
+        volume, _ = self.win.identidade(h, diretorio=True)
+        self.win.validar_acl(h, self.sid, diretorio=True)
+        nome = self.win.nome(h)
+        return self.t._filhos(self.win, pilha, nome, volume, partes, self.sid)
+
+    def test_ancestral_aberto_impede_rename_e_libera_apos_contexto(self):
+        from contextlib import ExitStack
+        destino = self.raiz / "movida"
+        with ExitStack() as pilha:
+            nome = self.filhos(pilha, ("intermediaria", "estado"))
+            self.assertTrue(nome.endswith("\\intermediaria\\estado"))
+            with self.assertRaises(OSError):
+                self.pai.rename(destino)
+        self.pai.rename(destino)
+        self.assertTrue((destino / "estado").is_dir())
+
+    def test_junction_intermediaria_recusada_antes_do_filho(self):
+        from contextlib import ExitStack
+        import subprocess
+        alias = self.raiz / "junction"
+        r = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(self.pai)],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        try:
+            with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^objeto$"):
+                with ExitStack() as pilha:
+                    self.filhos(pilha, ("junction", "estado"))
+        finally:
+            alias.rmdir()
+        self.assertTrue(self.fim.is_dir())
+
+    def test_acl_ancestral_real_ampliada_recusada(self):
+        from contextlib import ExitStack
+        import subprocess
+        r = subprocess.run(["icacls", str(self.pai), "/grant", "*S-1-1-0:(M)"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with self.assertRaisesRegex(self.t.ErroTravaAtualizacao, "^acl_ancestral$"):
+            with ExitStack() as pilha:
+                self.filhos(pilha, ("intermediaria", "estado"))
+
+    def test_nome_guid_raiz_real_e_volume(self):
+        with self.win.abrir(self.raiz.anchor, diretorio=True, estabilizar=True) as h:
+            nome = self.t._raiz_guid(self.win.nome(h))
+            self.acl.validar_volume(nome)
+            volume, _ = self.win.identidade(h, diretorio=True)
+            with self.win.abrir(nome, diretorio=True, estabilizar=True) as outro:
+                self.assertEqual(self.win.identidade(outro, diretorio=True)[0], volume)
+                self.assertEqual(self.win.nome(outro), nome)
+
+
 if __name__ == "__main__":
     unittest.main()
