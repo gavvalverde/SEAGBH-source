@@ -104,13 +104,16 @@ class DiarioAtualizacao:
             if extra.exists() or extra.is_symlink():
                 raise ErroDiarioAtualizacao("modo_journal")
 
+    def _uri(self):
+        return self._arquivo.as_uri() + "?mode=rw"
+
     @contextmanager
     def _transacao(self, *, escrita):
         self._verificar_local()
         if not self._arquivo.is_file():
             raise ErroDiarioAtualizacao("ausente")
         try:
-            with closing(sqlite3.connect(self._arquivo.as_uri() + "?mode=rw", uri=True,
+            with closing(sqlite3.connect(self._uri(), uri=True,
                                          timeout=_TIMEOUT, isolation_level=None)) as db:
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA synchronous=EXTRA")
