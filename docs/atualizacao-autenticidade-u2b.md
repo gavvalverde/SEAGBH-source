@@ -22,7 +22,7 @@ Os doze casos em `tests/unit/test_homologacao_k70_u2.py` cobrem fluxo nominal, p
 
 ## Gate
 
-Estado: proposta de código e lock, execução não realizada (TUF indisponível no ambiente, DNS externo indisponível; Python local 3.13). Exige CI dedicada e autorização específica para criá-la conforme AGENTS.md. Não abrir PR pronto para revisão antes das validações pertinentes nem promover artefatos de teste.
+Estado: proposta de código e lock, execução não realizada (TUF indisponível no ambiente, DNS externo indisponível; Python local 3.13). A CI dedicada foi autorizada pelo mantenedor e executa na branch de homologação, em PR e na main; somente leitura, checkout esparso, wheels fixadas e venv descartável. O aceite exige conferir os resultados nos dois sistemas e o HEAD revisado. Não abrir PR pronto para revisão antes das validações pertinentes nem promover artefatos de teste.
 
 Com uma venv exclusiva de Python 3.12 x64, wheels previamente obtidas do índice oficial com hashes e área descartável, executar `python -B -W error::ResourceWarning -m unittest -v tests.unit.test_homologacao_k70_u2`. CI não deve ter credenciais persistidas, serviços Firebase, deploy, publicação, binários do produto ou dados reais. A aquisição de dependências pela rede é separada dos ensaios com transporte sintético; não comprova máquina offline. Não reduzir os requisitos caso a instalação falhe.
 
